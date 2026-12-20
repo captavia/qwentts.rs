@@ -1,0 +1,408 @@
+use crate::bpe::BpeTokenizer;
+use crate::cuda::CudaRuntime;
+use crate::gguf::GgufFile;
+use crate::model::code_predictor::CodePredictorModel;
+use crate::model::codec_decoder::{CodecDecoder, TOKENIZER_SAMPLE_RATE};
+use crate::model::talker::TalkerModel;
+use crate::prompt::build_prompt;
+use crate::sampling::{apply_suppress, sample_top_k_p};
+use anyhow::{bail, Result};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub talker_model: PathBuf,
+    pub codec_model: PathBuf,
+    pub device_id: usize,
+    pub max_seq_len: usize,
+}
+
+impl EngineConfig {
+    pub fn new(talker_model: impl Into<PathBuf>, codec_model: impl Into<PathBuf>) -> Self {
+        Self {
+            talker_model: talker_model.into(),
+            codec_model: codec_model.into(),
+            device_id: 0,
+            max_seq_len: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    pub do_sample: bool,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub subtalker_do_sample: bool,
+    pub subtalker_temperature: f32,
+    pub subtalker_top_k: usize,
+    pub subtalker_top_p: f32,
+    pub seed: u64,
+    pub max_new_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceCloneRef {
+    pub ref_spk_emb: Vec<f32>,
+    /// Packed [K, T] row-major codes and frame count T
+    pub ref_codes: Option<(Vec<i32>, usize)>,
+    pub ref_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SynthesizeRequest {
+    pub text: String,
+    pub lang: String,
+    pub speaker: Option<String>,
+    pub instruct: Option<String>,
+    pub voice_clone: Option<VoiceCloneRef>,
+    pub sampling: SamplingParams,
+    pub dump_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SynthesizeEvent {
+    PrefillDone { t_ctx: usize, elapsed_ms: f64 },
+    FrameGenerated { step: usize, c0: i32 },
+    AudioReady { n_samples: usize, sample_rate: u32 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PerfStats {
+    pub prompt_build_ms: f64,
+    pub prefill_ms: f64,
+    pub talker_decode_ms: f64,
+    pub code_predictor_ms: f64,
+    pub codec_decode_ms: f64,
+    pub total_ms: f64,
+    pub n_frames: usize,
+    pub audio_sec: f64,
+    pub rtf: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SynthesizeResult {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub codes: Vec<[i32; 16]>,
+    pub stats: PerfStats,
+}
+
+pub struct TtsEngine {
+    rt: CudaRuntime,
+    talker_gf: GgufFile,
+    tok: BpeTokenizer,
+    pub talker: TalkerModel,
+    pub code_predictor: CodePredictorModel,
+    pub codec_decoder: CodecDecoder,
+}
+
+fn write_f32_bin(path: &Path, data: &[f32]) -> Result<()> {
+    let mut f = fs::File::create(path)?;
+    for &v in data {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+impl TtsEngine {
+    pub fn load(cfg: EngineConfig) -> Result<Self> {
+        let t0 = Instant::now();
+        let rt = CudaRuntime::new(cfg.device_id)?;
+        let talker_gf = GgufFile::open(&cfg.talker_model)?;
+        let arch = talker_gf.get_str("general.architecture")?;
+        if arch != "qwen3-tts" {
+            bail!("unexpected talker architecture '{arch}', expected 'qwen3-tts'");
+        }
+        let tok = BpeTokenizer::from_gguf(&talker_gf)?;
+        let mut talker = TalkerModel::load(&rt, &talker_gf, cfg.max_seq_len)?;
+        let code_predictor = CodePredictorModel::load(&rt, &talker_gf)?;
+        let mut rt = rt;
+        talker.register_cp_embeddings(&rt, &code_predictor.codec_embds)?;
+        talker.warm_prompt_cache(&mut rt, &talker_gf)?;
+
+        let codec_gf = GgufFile::open(&cfg.codec_model)?;
+        let codec_decoder = CodecDecoder::load(&rt, &codec_gf)?;
+
+        eprintln!(
+            "[Engine] Loaded in {:.1} ms (talker={} {} {}L, code_pred={}L, codec_tfm={}L)",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            talker.model_size,
+            talker.model_type,
+            talker.num_layers,
+            code_predictor.num_layers,
+            codec_decoder.tfm_layers
+        );
+
+        Ok(Self {
+            rt,
+            talker_gf,
+            tok,
+            talker,
+            code_predictor,
+            codec_decoder,
+        })
+    }
+
+    pub fn default_sampling(&self) -> SamplingParams {
+        let d = &self.talker.gen_defaults;
+        SamplingParams {
+            do_sample: d.do_sample,
+            temperature: d.temperature,
+            top_k: d.top_k,
+            top_p: d.top_p,
+            repetition_penalty: d.repetition_penalty,
+            subtalker_do_sample: d.subtalker_do_sample,
+            subtalker_temperature: d.subtalker_temperature,
+            subtalker_top_k: d.subtalker_top_k,
+            subtalker_top_p: d.subtalker_top_p,
+            seed: 42,
+            max_new_tokens: d.max_new_tokens.min(2048),
+        }
+    }
+
+    pub fn decode_codes_only(&mut self, codes_kt: &[i32], t: usize) -> Result<Vec<f32>> {
+        self.codec_decoder.decode_codes(&mut self.rt, codes_kt, t)
+    }
+
+    pub fn synthesize(
+        &mut self,
+        req: &SynthesizeRequest,
+        mut on_event: Option<&mut dyn FnMut(SynthesizeEvent)>,
+    ) -> Result<SynthesizeResult> {
+        let t_total = Instant::now();
+        let mut stats = PerfStats::default();
+
+        let ref_spk_emb = req.voice_clone.as_ref().map(|v| v.ref_spk_emb.as_slice());
+        let ref_codes = req
+            .voice_clone
+            .as_ref()
+            .and_then(|v| v.ref_codes.as_ref().map(|(c, t)| (c.as_slice(), *t)));
+        let ref_text = req
+            .voice_clone
+            .as_ref()
+            .and_then(|v| v.ref_text.as_deref())
+            .unwrap_or("");
+
+        if let Some(spk) = ref_spk_emb {
+            if spk.len() != self.talker.hidden_size {
+                bail!(
+                    "ref_spk_emb dim {} != talker hidden {}",
+                    spk.len(),
+                    self.talker.hidden_size
+                );
+            }
+        }
+
+        let t_build = Instant::now();
+        let prompt = build_prompt(
+            &mut self.rt,
+            &self.talker_gf,
+            &self.talker,
+            &self.code_predictor.codec_embds,
+            &self.tok,
+            &req.text,
+            &req.lang,
+            req.instruct.as_deref().unwrap_or(""),
+            req.speaker.as_deref().unwrap_or(""),
+            ref_spk_emb,
+            ref_text,
+            ref_codes,
+        )?;
+        stats.prompt_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[Prompt] Built: {} ids, N_text={}, T_ctx={}, T_trailing={}, icl={}",
+            prompt.prompt_ids.len(),
+            prompt.n_text,
+            prompt.t_ctx,
+            prompt.t_trailing,
+            !ref_text.is_empty() && ref_codes.is_some()
+        );
+
+        if let Some(ref dump_dir) = req.dump_dir {
+            fs::create_dir_all(dump_dir)?;
+            let ids_txt = prompt
+                .prompt_ids
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(dump_dir.join("prompt_ids.txt"), ids_txt + "\n")?;
+            write_f32_bin(&dump_dir.join("input_embed.bin"), &prompt.input_embed)?;
+        }
+
+        // Prefill
+        let t_prefill = Instant::now();
+        let mut logits = self
+            .talker
+            .prefill(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
+        stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(ref dump_dir) = req.dump_dir {
+            write_f32_bin(&dump_dir.join("logits_prefill.bin"), &logits)?;
+        }
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(SynthesizeEvent::PrefillDone {
+                t_ctx: prompt.t_ctx,
+                elapsed_ms: stats.prefill_ms,
+            });
+        }
+
+        let sp = &req.sampling;
+        let talker_temp = if sp.do_sample { sp.temperature } else { 0.0 };
+        let subtk_temp = if sp.subtalker_do_sample {
+            sp.subtalker_temperature
+        } else {
+            0.0
+        };
+        let vocab = self.talker.vocab_size;
+        let hidden = self.talker.hidden_size;
+        let eos_id = self.talker.codec_specials.eos_id;
+        let num_groups = self.talker.num_code_groups;
+
+        let mut all_codes: Vec<[i32; 16]> = Vec::with_capacity(sp.max_new_tokens);
+        let mut history: Vec<i32> = Vec::with_capacity(sp.max_new_tokens);
+        let mut subseq_counter: u64 = 0;
+
+        for step in 0..sp.max_new_tokens {
+            apply_suppress(&mut logits, vocab - 1024, vocab, eos_id);
+            let (c0, u0) = sample_top_k_p(
+                &mut logits,
+                talker_temp,
+                sp.top_k,
+                sp.top_p,
+                sp.repetition_penalty,
+                &history,
+                sp.seed,
+                subseq_counter,
+            );
+            let subseq_base = subseq_counter;
+            subseq_counter += 1;
+
+            if step < 4 {
+                eprintln!("[Sample] step={step} c0={c0} u={u0:.8} subseq={subseq_base}");
+            }
+            if c0 == eos_id {
+                eprintln!("[Pipeline] EOS at step {step}");
+                break;
+            }
+
+            let t_cp = Instant::now();
+            let codes = self.code_predictor.predict_frame(
+                &mut self.rt,
+                &self.talker.hidden_bridge,
+                &self.talker.codec_embd,
+                c0,
+                subtk_temp,
+                sp.subtalker_top_k,
+                sp.subtalker_top_p,
+                sp.seed,
+                subseq_base,
+            )?;
+            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
+            subseq_counter += (num_groups - 1) as u64;
+
+            all_codes.push(codes);
+            history.push(c0);
+
+            if let Some(cb) = on_event.as_deref_mut() {
+                cb(SynthesizeEvent::FrameGenerated { step, c0 });
+            }
+
+            if step + 1 < sp.max_new_tokens {
+                let overlay = if step < prompt.t_trailing {
+                    &prompt.trailing_text_hidden[step * hidden..(step + 1) * hidden]
+                } else {
+                    &prompt.tts_pad_embed
+                };
+                let t_tk = Instant::now();
+                logits = self.talker.decode_step(
+                    &mut self.rt,
+                    &codes,
+                    &self.code_predictor.codec_embds,
+                    overlay,
+                )?;
+                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        stats.n_frames = all_codes.len();
+
+        if let Some(ref dump_dir) = req.dump_dir {
+            let mut txt = String::new();
+            for row in &all_codes {
+                let line = row
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                txt.push_str(&line);
+                txt.push('\n');
+            }
+            fs::write(dump_dir.join("codes.txt"), txt)?;
+        }
+
+        let samples = if all_codes.is_empty() {
+            Vec::new()
+        } else {
+            let mut gen_kt = vec![0i32; num_groups * all_codes.len()];
+            let t_gen = all_codes.len();
+            for k in 0..num_groups {
+                let dst_row = &mut gen_kt[k * t_gen..(k + 1) * t_gen];
+                for (t, frame) in all_codes.iter().enumerate() {
+                    dst_row[t] = frame[k];
+                }
+            }
+            let t_codec = Instant::now();
+            let audio = self
+                .codec_decoder
+                .decode_with_icl_ref(&mut self.rt, ref_codes, &gen_kt, t_gen)?;
+            stats.codec_decode_ms = t_codec.elapsed().as_secs_f64() * 1000.0;
+            audio
+        };
+
+        stats.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        stats.audio_sec = (samples.len() as f64) / (TOKENIZER_SAMPLE_RATE as f64);
+        stats.rtf = if stats.audio_sec > 0.0 {
+            (stats.total_ms / 1000.0) / stats.audio_sec
+        } else {
+            0.0
+        };
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(SynthesizeEvent::AudioReady {
+                n_samples: samples.len(),
+                sample_rate: TOKENIZER_SAMPLE_RATE,
+            });
+        }
+
+        eprintln!(
+            "[Perf] build={:.1}ms prefill={:.1}ms talker={:.1}ms ({:.2}ms/f) cp={:.1}ms ({:.2}ms/f) codec={:.1}ms total={:.1}ms frames={} audio={:.2}s RTF={:.3}",
+            stats.prompt_build_ms,
+            stats.prefill_ms,
+            stats.talker_decode_ms,
+            if stats.n_frames > 0 { stats.talker_decode_ms / stats.n_frames as f64 } else { 0.0 },
+            stats.code_predictor_ms,
+            if stats.n_frames > 0 { stats.code_predictor_ms / stats.n_frames as f64 } else { 0.0 },
+            stats.codec_decode_ms,
+            stats.total_ms,
+            stats.n_frames,
+            stats.audio_sec,
+            stats.rtf,
+        );
+
+        Ok(SynthesizeResult {
+            samples,
+            sample_rate: TOKENIZER_SAMPLE_RATE,
+            codes: all_codes,
+            stats,
+        })
+    }
+}

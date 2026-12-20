@@ -1,0 +1,403 @@
+use crate::gguf::{GgmlType, GgufFile};
+use anyhow::{bail, Context, Result};
+use cudarc::cublas::CudaBlas;
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+};
+use cudarc::nvrtc::Ptx;
+use half::f16;
+use std::sync::Arc;
+
+pub mod ops;
+
+const Q8_GEMV_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/q8_gemv.ptx"));
+const TRANSFORMER_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/transformer_ops.ptx"));
+const CODEC_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/codec_ops.ptx"));
+
+pub struct Q8SoaMatrix {
+    pub qs: CudaSlice<i8>,
+    pub ds: CudaSlice<f16>,
+    pub nrows: usize,
+    pub ncols: usize,
+}
+
+pub enum LinearWeight {
+    Q8Soa(Q8SoaMatrix),
+    F16 {
+        data: CudaSlice<f16>,
+        nrows: usize,
+        ncols: usize,
+    },
+}
+
+impl LinearWeight {
+    pub fn nrows(&self) -> usize {
+        match self {
+            Self::Q8Soa(m) => m.nrows,
+            Self::F16 { nrows, .. } => *nrows,
+        }
+    }
+
+    pub fn ncols(&self) -> usize {
+        match self {
+            Self::Q8Soa(m) => m.ncols,
+            Self::F16 { ncols, .. } => *ncols,
+        }
+    }
+}
+
+pub struct CudaKernels {
+    pub q8_0_repack_to_soa: CudaFunction,
+    pub quantize_row_q8_soa: CudaFunction,
+    pub rms_norm_quantize_q8_soa_f32: CudaFunction,
+    pub gemv_q8_0_soa_n1: CudaFunction,
+    pub gemv_q8_0_soa_n1_add: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n1: CudaFunction,
+    pub gemv_q8_0_soa_glu_q8_soa_n1: CudaFunction,
+    pub gemv_q8_0_soa_n2: CudaFunction,
+    pub gemv_q8_0_soa_n2_add: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n2: CudaFunction,
+    pub gemv_q8_0_soa_glu_q8_soa_n2: CudaFunction,
+    pub dequant_q8_0_soa_to_f16: CudaFunction,
+    pub f32_to_f16: CudaFunction,
+    pub f16_to_f32: CudaFunction,
+
+    pub rms_norm_f32: CudaFunction,
+    pub qk_norm_rope_neox_f32: CudaFunction,
+    pub qk_norm_rope_kv_write_decode_f16: CudaFunction,
+    pub kv_cache_write_f16: CudaFunction,
+    pub gqa_attention_decode_f16kv_ptr: CudaFunction,
+    pub gqa_attention_decode_splitk_f16kv_ptr: CudaFunction,
+    pub gqa_attention_decode_splitk_reduce: CudaFunction,
+    pub gqa_attention_decode_splitk_reduce_q8_soa: CudaFunction,
+    pub cp_qk_rope_attn_q8_soa_f16kv: CudaFunction,
+    pub gqa_attention_prefill_f16kv: CudaFunction,
+    pub q_to_gqa_grouped_f16: CudaFunction,
+    pub causal_softmax_f32_to_f16: CudaFunction,
+    pub gqa_grouped_to_attn_f32: CudaFunction,
+    pub causal_sliding_attention_f32: CudaFunction,
+    pub causal_sliding_attention_f32_hist: CudaFunction,
+    pub swiglu_f32: CudaFunction,
+    pub silu_inplace_f32: CudaFunction,
+    pub add_f32: CudaFunction,
+    pub add_scaled_residual_f32: CudaFunction,
+    pub add_bias_f32: CudaFunction,
+    pub add_bias_ch_first_f32: CudaFunction,
+    pub embed_gather_q8_0_soa: CudaFunction,
+    pub embed_gather_q8_0_soa_indirect: CudaFunction,
+    pub compose_talker_embed_16: CudaFunction,
+    pub sum_ref_codes_batch: CudaFunction,
+    pub transpose_2d_f32: CudaFunction,
+    pub sample_top_kp_f32_v2048: CudaFunction,
+
+    pub im2col_1d_causal_f16: CudaFunction,
+    pub im2col_1d_causal_hist_f16: CudaFunction,
+    pub update_conv_hist_f32: CudaFunction,
+    pub concat_prev1_ct_f32_to_f16: CudaFunction,
+    pub scatter_ct_tile_bias_f32: CudaFunction,
+    pub slice_ct_f32_to_f16: CudaFunction,
+    pub col2im_transconv1d_causal_f32: CudaFunction,
+    pub snake_beta_f32: CudaFunction,
+    pub dwconv1d_causal_k7_f32: CudaFunction,
+    pub dwconv1d_causal_k7_hist_f32: CudaFunction,
+    pub layer_norm_f32: CudaFunction,
+    pub gelu_tanh_f32: CudaFunction,
+    pub clamp_f32: CudaFunction,
+}
+
+pub struct CudaRuntime {
+    pub ctx: Arc<CudaContext>,
+    pub stream: Arc<CudaStream>,
+    pub blas: CudaBlas,
+    pub kernels: CudaKernels,
+
+    // Reusable scratchpads (grown on demand, uninitialized).
+    pub w_f16_scratch: CudaSlice<f16>,
+    pub x_f16_scratch: CudaSlice<f16>,
+    pub q8_1_qs: CudaSlice<i8>,
+    pub q8_1_ds: CudaSlice<f16>,
+    pub q8_1_qs_b: CudaSlice<i8>,
+    pub q8_1_ds_b: CudaSlice<f16>,
+    pub codec_col_f16: CudaSlice<f16>,
+    pub codec_tile_f32: CudaSlice<f32>,
+    pub codec_gemm_f32: CudaSlice<f32>,
+    pub attn_splitk_o: CudaSlice<f32>,
+    pub attn_splitk_m: CudaSlice<f32>,
+    pub attn_splitk_l: CudaSlice<f32>,
+    pub zero_bias_null: CudaSlice<f32>,
+}
+
+impl CudaRuntime {
+    pub fn new(device_id: usize) -> Result<Self> {
+        let ctx = CudaContext::new(device_id)
+            .with_context(|| format!("failed to initialize CUDA device {device_id}"))?;
+        // Single-stream sequential execution: disable per-slice event tracking
+        // to eliminate cuEventRecord/cuStreamWaitEvent overhead and allow CUDA Graph capture.
+        unsafe { ctx.disable_event_tracking(); }
+        // Non-blocking dedicated stream (required for CUDA Graph stream capture).
+        let stream = ctx.new_stream()
+            .context("failed to create non-blocking CUDA stream")?;
+        let blas = CudaBlas::new(stream.clone())
+            .context("failed to initialize cuBLAS handle")?;
+
+        let m_q8 = ctx.load_module(Ptx::from_src(Q8_GEMV_PTX))
+            .context("failed to load q8_gemv.ptx")?;
+        let m_tr = ctx.load_module(Ptx::from_src(TRANSFORMER_OPS_PTX))
+            .context("failed to load transformer_ops.ptx")?;
+        let m_co = ctx.load_module(Ptx::from_src(CODEC_OPS_PTX))
+            .context("failed to load codec_ops.ptx")?;
+
+        let kernels = CudaKernels {
+            q8_0_repack_to_soa: m_q8.load_function("q8_0_repack_to_soa")?,
+            quantize_row_q8_soa: m_q8.load_function("quantize_row_q8_soa")?,
+            rms_norm_quantize_q8_soa_f32: m_q8.load_function("rms_norm_quantize_q8_soa_f32")?,
+            gemv_q8_0_soa_n1: m_q8.load_function("gemv_q8_0_soa_n1")?,
+            gemv_q8_0_soa_n1_add: m_q8.load_function("gemv_q8_0_soa_n1_add")?,
+            gemv_q8_0_soa_qkv_n1: m_q8.load_function("gemv_q8_0_soa_qkv_n1")?,
+            gemv_q8_0_soa_glu_q8_soa_n1: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n1")?,
+            gemv_q8_0_soa_n2: m_q8.load_function("gemv_q8_0_soa_n2")?,
+            gemv_q8_0_soa_n2_add: m_q8.load_function("gemv_q8_0_soa_n2_add")?,
+            gemv_q8_0_soa_qkv_n2: m_q8.load_function("gemv_q8_0_soa_qkv_n2")?,
+            gemv_q8_0_soa_glu_q8_soa_n2: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n2")?,
+            dequant_q8_0_soa_to_f16: m_q8.load_function("dequant_q8_0_soa_to_f16")?,
+            f32_to_f16: m_q8.load_function("f32_to_f16")?,
+            f16_to_f32: m_q8.load_function("f16_to_f32")?,
+
+            rms_norm_f32: m_tr.load_function("rms_norm_f32")?,
+            qk_norm_rope_neox_f32: m_tr.load_function("qk_norm_rope_neox_f32")?,
+            qk_norm_rope_kv_write_decode_f16: m_tr.load_function("qk_norm_rope_kv_write_decode_f16")?,
+            kv_cache_write_f16: m_tr.load_function("kv_cache_write_f16")?,
+            gqa_attention_decode_f16kv_ptr: m_tr.load_function("gqa_attention_decode_f16kv_ptr")?,
+            gqa_attention_decode_splitk_f16kv_ptr: m_tr.load_function("gqa_attention_decode_splitk_f16kv_ptr")?,
+            gqa_attention_decode_splitk_reduce: m_tr.load_function("gqa_attention_decode_splitk_reduce")?,
+            gqa_attention_decode_splitk_reduce_q8_soa: m_tr.load_function("gqa_attention_decode_splitk_reduce_q8_soa")?,
+            cp_qk_rope_attn_q8_soa_f16kv: m_tr.load_function("cp_qk_rope_attn_q8_soa_f16kv")?,
+            gqa_attention_prefill_f16kv: m_tr.load_function("gqa_attention_prefill_f16kv")?,
+            q_to_gqa_grouped_f16: m_tr.load_function("q_to_gqa_grouped_f16")?,
+            causal_softmax_f32_to_f16: m_tr.load_function("causal_softmax_f32_to_f16")?,
+            gqa_grouped_to_attn_f32: m_tr.load_function("gqa_grouped_to_attn_f32")?,
+            causal_sliding_attention_f32: m_tr.load_function("causal_sliding_attention_f32")?,
+            causal_sliding_attention_f32_hist: m_tr.load_function("causal_sliding_attention_f32_hist")?,
+            swiglu_f32: m_tr.load_function("swiglu_f32")?,
+            silu_inplace_f32: m_tr.load_function("silu_inplace_f32")?,
+            add_f32: m_tr.load_function("add_f32")?,
+            add_scaled_residual_f32: m_tr.load_function("add_scaled_residual_f32")?,
+            add_bias_f32: m_tr.load_function("add_bias_f32")?,
+            add_bias_ch_first_f32: m_tr.load_function("add_bias_ch_first_f32")?,
+            embed_gather_q8_0_soa: m_tr.load_function("embed_gather_q8_0_soa")?,
+            embed_gather_q8_0_soa_indirect: m_tr.load_function("embed_gather_q8_0_soa_indirect")?,
+            compose_talker_embed_16: m_tr.load_function("compose_talker_embed_16")?,
+            sum_ref_codes_batch: m_tr.load_function("sum_ref_codes_batch")?,
+            transpose_2d_f32: m_tr.load_function("transpose_2d_f32")?,
+            sample_top_kp_f32_v2048: m_tr.load_function("sample_top_kp_f32_v2048")?,
+
+            im2col_1d_causal_f16: m_co.load_function("im2col_1d_causal_f16")?,
+            im2col_1d_causal_hist_f16: m_co.load_function("im2col_1d_causal_hist_f16")?,
+            update_conv_hist_f32: m_co.load_function("update_conv_hist_f32")?,
+            concat_prev1_ct_f32_to_f16: m_co.load_function("concat_prev1_ct_f32_to_f16")?,
+            scatter_ct_tile_bias_f32: m_co.load_function("scatter_ct_tile_bias_f32")?,
+            slice_ct_f32_to_f16: m_co.load_function("slice_ct_f32_to_f16")?,
+            col2im_transconv1d_causal_f32: m_co.load_function("col2im_transconv1d_causal_f32")?,
+            snake_beta_f32: m_co.load_function("snake_beta_f32")?,
+            dwconv1d_causal_k7_f32: m_co.load_function("dwconv1d_causal_k7_f32")?,
+            dwconv1d_causal_k7_hist_f32: m_co.load_function("dwconv1d_causal_k7_hist_f32")?,
+            layer_norm_f32: m_co.load_function("layer_norm_f32")?,
+            gelu_tanh_f32: m_co.load_function("gelu_tanh_f32")?,
+            clamp_f32: m_co.load_function("clamp_f32")?,
+        };
+
+        // Pre-allocate modest scratchpads; grown lazily without zero-fill.
+        let w_f16_scratch = unsafe { stream.alloc::<f16>(4096 * 2048)? }; // 16 MB
+        let x_f16_scratch = unsafe { stream.alloc::<f16>(512 * 4096)? };  // 4 MB
+        let q8_1_qs = unsafe { stream.alloc::<i8>(2 * 4096)? };      // 8 KB
+        let q8_1_ds = unsafe { stream.alloc::<f16>(2 * 128)? };      // 512 B
+        let q8_1_qs_b = unsafe { stream.alloc::<i8>(2 * 4096)? };    // 8 KB
+        let q8_1_ds_b = unsafe { stream.alloc::<f16>(2 * 128)? };    // 512 B
+        let codec_col_f16 = unsafe { stream.alloc::<f16>(1)? };
+        let codec_tile_f32 = unsafe { stream.alloc::<f32>(1)? };
+        let codec_gemm_f32 = unsafe { stream.alloc::<f32>(1)? };
+        let attn_splitk_o = unsafe { stream.alloc::<f32>(32 * 16 * 128)? }; // max 32 Q heads, 16 splits
+        let attn_splitk_m = unsafe { stream.alloc::<f32>(32 * 16)? };
+        let attn_splitk_l = unsafe { stream.alloc::<f32>(32 * 16)? };
+        let zero_bias_null = stream.alloc_zeros::<f32>(1)?;
+
+        Ok(Self {
+            ctx,
+            stream,
+            blas,
+            kernels,
+            w_f16_scratch,
+            x_f16_scratch,
+            q8_1_qs,
+            q8_1_ds,
+            q8_1_qs_b,
+            q8_1_ds_b,
+            codec_col_f16,
+            codec_tile_f32,
+            codec_gemm_f32,
+            attn_splitk_o,
+            attn_splitk_m,
+            attn_splitk_l,
+            zero_bias_null,
+        })
+    }
+
+    pub fn ensure_w_f16_scratch(&mut self, elems: usize) -> Result<()> {
+        if self.w_f16_scratch.len() < elems {
+            self.w_f16_scratch = unsafe { self.stream.alloc::<f16>(elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_x_f16_scratch(&mut self, elems: usize) -> Result<()> {
+        if self.x_f16_scratch.len() < elems {
+            self.x_f16_scratch = unsafe { self.stream.alloc::<f16>(elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_q8_1_scratch(&mut self, max_rows: usize, max_dim: usize) -> Result<()> {
+        let qs_elems = max_rows * max_dim;
+        let ds_elems = max_rows * (max_dim / 32);
+        if self.q8_1_qs.len() < qs_elems {
+            self.q8_1_qs = unsafe { self.stream.alloc::<i8>(qs_elems)? };
+        }
+        if self.q8_1_ds.len() < ds_elems {
+            self.q8_1_ds = unsafe { self.stream.alloc::<f16>(ds_elems)? };
+        }
+        if self.q8_1_qs_b.len() < qs_elems {
+            self.q8_1_qs_b = unsafe { self.stream.alloc::<i8>(qs_elems)? };
+        }
+        if self.q8_1_ds_b.len() < ds_elems {
+            self.q8_1_ds_b = unsafe { self.stream.alloc::<f16>(ds_elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_codec_col_f16(&mut self, elems: usize) -> Result<()> {
+        if self.codec_col_f16.len() < elems {
+            self.codec_col_f16 = unsafe { self.stream.alloc::<f16>(elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_codec_tile_f32(&mut self, elems: usize) -> Result<()> {
+        if self.codec_tile_f32.len() < elems {
+            self.codec_tile_f32 = unsafe { self.stream.alloc::<f32>(elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_codec_gemm_f32(&mut self, elems: usize) -> Result<()> {
+        if self.codec_gemm_f32.len() < elems {
+            self.codec_gemm_f32 = unsafe { self.stream.alloc::<f32>(elems)? };
+        }
+        Ok(())
+    }
+
+    pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>> {
+        Ok(self.stream.clone_htod(data)?)
+    }
+
+    pub fn upload_f16(&self, data: &[f16]) -> Result<CudaSlice<f16>> {
+        Ok(self.stream.clone_htod(data)?)
+    }
+
+    pub fn upload_gguf_f32(&self, gf: &GgufFile, name: &str) -> Result<CudaSlice<f32>> {
+        let v = gf.tensor_to_f32_vec(name)?;
+        self.upload_f32(&v)
+    }
+
+    pub fn upload_gguf_f16(&self, gf: &GgufFile, name: &str) -> Result<CudaSlice<f16>> {
+        let v = gf.tensor_to_f16_vec(name)?;
+        self.upload_f16(&v)
+    }
+
+    pub fn upload_q8_0_as_soa(
+        &self,
+        raw_bytes: &[u8],
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<Q8SoaMatrix> {
+        if ncols % 32 != 0 {
+            bail!("upload_q8_0_as_soa: ncols ({ncols}) must be multiple of 32");
+        }
+        let nb = ncols / 32;
+        let expected = nrows * nb * 34;
+        if raw_bytes.len() != expected {
+            bail!(
+                "upload_q8_0_as_soa: byte len {} != expected {expected} (nrows={nrows}, ncols={ncols})",
+                raw_bytes.len()
+            );
+        }
+
+        let raw_dev = self.stream.clone_htod(raw_bytes)?;
+        let mut qs = self.stream.alloc_zeros::<i8>(nrows * ncols)?;
+        let mut ds = self.stream.alloc_zeros::<f16>(nrows * nb)?;
+
+        let total_blocks = (nrows * nb) as u32;
+        let threads = 256u32;
+        let blocks = total_blocks.div_ceil(threads).min(65535);
+        let cfg = LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let nr = nrows as i32;
+        let nc = ncols as i32;
+        unsafe {
+            self.stream
+                .launch_builder(&self.kernels.q8_0_repack_to_soa)
+                .arg(&raw_dev)
+                .arg(&mut qs)
+                .arg(&mut ds)
+                .arg(&nr)
+                .arg(&nc)
+                .launch(cfg)?;
+        }
+        // `raw_dev` dropped here (wait for repack kernel on this stream).
+        self.stream.synchronize()?;
+        Ok(Q8SoaMatrix {
+            qs,
+            ds,
+            nrows,
+            ncols,
+        })
+    }
+
+    pub fn load_linear_q8(&self, gf: &GgufFile, name: &str) -> Result<Q8SoaMatrix> {
+        let info = gf.tensor_info(name)?;
+        if info.dims.len() != 2 {
+            bail!("expected 2D tensor for '{name}', got {:?}", info.dims);
+        }
+        let ncols = info.dims[0];
+        let nrows = info.dims[1];
+        if info.dtype != GgmlType::Q8_0 {
+            bail!(
+                "expected Q8_0 for '{name}', got {:?} (Stage 1 supports Q8_0 linear weights)",
+                info.dtype
+            );
+        }
+        let raw = gf.tensor_bytes(name)?;
+        self.upload_q8_0_as_soa(raw, nrows, ncols)
+    }
+
+    pub fn load_linear_any(&self, gf: &GgufFile, name: &str) -> Result<LinearWeight> {
+        let info = gf.tensor_info(name)?;
+        if info.dims.len() != 2 {
+            bail!("expected 2D tensor for '{name}', got {:?}", info.dims);
+        }
+        let ncols = info.dims[0];
+        let nrows = info.dims[1];
+        match info.dtype {
+            GgmlType::Q8_0 => {
+                let m = self.upload_q8_0_as_soa(gf.tensor_bytes(name)?, nrows, ncols)?;
+                Ok(LinearWeight::Q8Soa(m))
+            }
+            GgmlType::F16 | GgmlType::F32 | GgmlType::BF16 => {
+                let data = self.upload_gguf_f16(gf, name)?;
+                Ok(LinearWeight::F16 { data, nrows, ncols })
+            }
+        }
+    }
+}

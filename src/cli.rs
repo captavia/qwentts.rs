@@ -1,0 +1,223 @@
+use crate::pipeline::{EngineConfig, SynthesizeRequest, TtsEngine, VoiceCloneRef};
+use crate::wav::{read_rvq_file, read_spk_file, write_wav_pcm16};
+use anyhow::{bail, Result};
+use clap::Args;
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+pub struct SynthArgs {
+    /// Path to talker GGUF model (e.g. qwen-talker-0.6b-base-Q8_0.gguf)
+    #[arg(short, long)]
+    pub model: PathBuf,
+
+    /// Path to 12 Hz codec GGUF model (e.g. qwen-tokenizer-12hz-Q8_0.gguf)
+    #[arg(short, long)]
+    pub codec: PathBuf,
+
+    /// Text to synthesize (reads stdin if omitted and not using --decode-rvq/--decode-codes-txt)
+    #[arg(short, long)]
+    pub text: Option<String>,
+
+    /// Output WAV file path
+    #[arg(short, long, default_value = "output.wav")]
+    pub output: PathBuf,
+
+    /// Language name (e.g. auto, English, Chinese)
+    #[arg(long, default_value = "auto")]
+    pub lang: String,
+
+    /// Built-in speaker name (CustomVoice models)
+    #[arg(long)]
+    pub speaker: Option<String>,
+
+    /// Style instruction (VoiceDesign / CustomVoice models)
+    #[arg(long)]
+    pub instruct: Option<String>,
+
+    /// Reference speaker embedding (.spk) for voice cloning
+    #[arg(long)]
+    pub ref_spk: Option<PathBuf>,
+
+    /// Reference RVQ codes (.rvq) for ICL voice cloning
+    #[arg(long)]
+    pub ref_rvq: Option<PathBuf>,
+
+    /// Reference transcript text for ICL voice cloning
+    #[arg(long)]
+    pub ref_text: Option<String>,
+
+    /// Sampling seed
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+
+    /// Use greedy decoding (temperature = 0)
+    #[arg(long, default_value_t = false)]
+    pub greedy: bool,
+
+    /// Talker/subtalker temperature override
+    #[arg(long)]
+    pub temp: Option<f32>,
+
+    /// Top-k override
+    #[arg(long)]
+    pub top_k: Option<usize>,
+
+    /// Top-p override
+    #[arg(long)]
+    pub top_p: Option<f32>,
+
+    /// Repetition penalty override
+    #[arg(long)]
+    pub rep_pen: Option<f32>,
+
+    /// Max generated audio frames (12.5 Hz)
+    #[arg(long)]
+    pub max_new: Option<usize>,
+
+    /// CUDA device index
+    #[arg(long, default_value_t = 0)]
+    pub device: usize,
+
+    /// Optional directory to dump intermediate tensors for parity testing
+    #[arg(long)]
+    pub dump: Option<PathBuf>,
+
+    /// Debug helper: directly decode a packed .rvq file to WAV
+    #[arg(long)]
+    pub decode_rvq: Option<PathBuf>,
+
+    /// Debug helper: directly decode a whitespace-separated [T, 16] codes text file to WAV
+    #[arg(long)]
+    pub decode_codes_txt: Option<PathBuf>,
+}
+
+pub fn run_synth(args: SynthArgs) -> Result<()> {
+    let mut cfg = EngineConfig::new(&args.model, &args.codec);
+    cfg.device_id = args.device;
+    let mut engine = TtsEngine::load(cfg)?;
+
+    if let Some(rvq_path) = args.decode_rvq {
+        let (codes_kt, t_frames) = read_rvq_file(&rvq_path, engine.talker.num_code_groups, 11)?;
+        let audio = engine.decode_codes_only(&codes_kt, t_frames)?;
+        write_wav_pcm16(&args.output, &audio, 24_000)?;
+        eprintln!(
+            "[CLI] Decoded {t_frames} frames from {} -> {} ({} samples)",
+            rvq_path.display(),
+            args.output.display(),
+            audio.len()
+        );
+        return Ok(());
+    }
+
+    if let Some(txt_path) = args.decode_codes_txt {
+        let content = fs::read_to_string(&txt_path)?;
+        let k = engine.talker.num_code_groups;
+        let rows: Vec<Vec<i32>> = content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                l.split_whitespace()
+                    .map(|tok| tok.parse::<i32>().expect("invalid code int"))
+                    .collect()
+            })
+            .collect();
+        let t_frames = rows.len();
+        let mut codes_kt = vec![0i32; k * t_frames];
+        for (t, row) in rows.iter().enumerate() {
+            if row.len() != k {
+                bail!("line {t} has {} codes, expected {k}", row.len());
+            }
+            for g in 0..k {
+                codes_kt[g * t_frames + t] = row[g];
+            }
+        }
+        let audio = engine.decode_codes_only(&codes_kt, t_frames)?;
+        write_wav_pcm16(&args.output, &audio, 24_000)?;
+        eprintln!(
+            "[CLI] Decoded {t_frames} frames from {} -> {} ({} samples)",
+            txt_path.display(),
+            args.output.display(),
+            audio.len()
+        );
+        return Ok(());
+    }
+
+    let text = match args.text {
+        Some(t) => t,
+        None => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf.trim().to_string()
+        }
+    };
+    if text.is_empty() {
+        bail!("input text is empty");
+    }
+
+    let voice_clone = if let Some(ref spk_path) = args.ref_spk {
+        let spk = read_spk_file(spk_path)?;
+        let ref_codes = if let Some(ref rvq_path) = args.ref_rvq {
+            Some(read_rvq_file(rvq_path, engine.talker.num_code_groups, 11)?)
+        } else {
+            None
+        };
+        Some(VoiceCloneRef {
+            ref_spk_emb: spk,
+            ref_codes,
+            ref_text: args.ref_text.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut sampling = engine.default_sampling();
+    sampling.seed = args.seed;
+    if args.greedy {
+        sampling.do_sample = false;
+        sampling.temperature = 0.0;
+        sampling.subtalker_do_sample = false;
+        sampling.subtalker_temperature = 0.0;
+    } else if let Some(t) = args.temp {
+        sampling.do_sample = t > 0.0;
+        sampling.temperature = t;
+        sampling.subtalker_do_sample = t > 0.0;
+        sampling.subtalker_temperature = t;
+    }
+    if let Some(k) = args.top_k {
+        sampling.top_k = k;
+        sampling.subtalker_top_k = k;
+    }
+    if let Some(p) = args.top_p {
+        sampling.top_p = p;
+        sampling.subtalker_top_p = p;
+    }
+    if let Some(rp) = args.rep_pen {
+        sampling.repetition_penalty = rp;
+    }
+    if let Some(mn) = args.max_new {
+        sampling.max_new_tokens = mn;
+    }
+
+    let req = SynthesizeRequest {
+        text,
+        lang: args.lang,
+        speaker: args.speaker,
+        instruct: args.instruct,
+        voice_clone,
+        sampling,
+        dump_dir: args.dump,
+    };
+
+    let res = engine.synthesize(&req, None)?;
+    write_wav_pcm16(&args.output, &res.samples, res.sample_rate)?;
+    eprintln!(
+        "[CLI] Wrote {} ({} samples, {:.2}s, RTF {:.3})",
+        args.output.display(),
+        res.samples.len(),
+        res.stats.audio_sec,
+        res.stats.rtf
+    );
+    Ok(())
+}
