@@ -33,7 +33,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed=kernels/common.cuh");
 
-    let kernels = ["q8_gemv", "transformer_ops", "codec_ops"];
+    let kernels = ["q8_gemv", "transformer_ops", "codec_ops", "gemm_f16"];
     for stem in kernels {
         let src = Path::new("kernels").join(format!("{stem}.cu"));
         let dst = out_dir.join(format!("{stem}.ptx"));

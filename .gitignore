@@ -1,4 +1,7 @@
 /target
+/ref
+/out
+tui-overview.png
 *.wav
 *.rvq
 *.spk

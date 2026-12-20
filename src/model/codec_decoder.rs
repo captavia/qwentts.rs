@@ -2,7 +2,6 @@ use crate::cuda::ops;
 use crate::cuda::{CudaRuntime, Q8SoaMatrix};
 use crate::gguf::GgufFile;
 use anyhow::Result;
-use cudarc::cublas::sys as cublas_sys;
 use cudarc::driver::CudaSlice;
 use half::f16;
 
@@ -609,11 +608,11 @@ impl CodecDecoder {
         ops::f32_to_f16(rt, &aco_f32, &mut aco_f16, t * dim)?;
         let mut h_sem = unsafe { rt.stream.alloc::<f32>(t * vqh)? };
         let mut h_aco = unsafe { rt.stream.alloc::<f32>(t * vqh)? };
-        ops::cublas_gemm_f16_to_f32(
-            &rt.blas,
+        ops::gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            ops::GemmOp::T,
+            ops::GemmOp::N,
             vqh as i32,
             t as i32,
             dim as i32,
@@ -624,11 +623,11 @@ impl CodecDecoder {
             &mut h_sem,
             vqh as i32,
         )?;
-        ops::cublas_gemm_f16_to_f32(
-            &rt.blas,
+        ops::gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            ops::GemmOp::T,
+            ops::GemmOp::N,
             vqh as i32,
             t as i32,
             dim as i32,

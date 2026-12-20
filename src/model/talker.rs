@@ -405,9 +405,9 @@ impl TalkerModel {
         let mut mid = unsafe { rt.stream.alloc::<f32>(t_ctx * inter)? };
 
         let use_f16_share = t_ctx > 2;
-        let use_cublas_attn =
+        let use_wmma_attn =
             t_ctx > 16 && t_ctx <= 1024 && self.n_head_q == 2 * self.n_head_kv;
-        let mut attn_bufs = if use_cublas_attn {
+        let mut attn_bufs = if use_wmma_attn {
             let group = self.n_head_q / self.n_head_kv;
             let qg = unsafe { rt.stream.alloc::<f16>(self.n_head_kv * group * t_ctx * self.head_dim)? };
             let sc = unsafe { rt.stream.alloc::<f32>(self.n_head_kv * group * t_ctx * t_ctx)? };
@@ -458,7 +458,7 @@ impl TalkerModel {
                 self.max_seq_len,
             )?;
             if let Some((ref mut qg, ref mut sc, ref mut pr, ref mut og)) = attn_bufs {
-                ops::gqa_attention_prefill_cublas(
+                ops::gqa_attention_prefill_wmma(
                     rt,
                     &q,
                     &self.k_cache[l],

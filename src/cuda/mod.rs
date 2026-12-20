@@ -1,6 +1,5 @@
 use crate::gguf::{GgmlType, GgufFile};
 use anyhow::{bail, Context, Result};
-use cudarc::cublas::CudaBlas;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -13,6 +12,7 @@ pub mod ops;
 const Q8_GEMV_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/q8_gemv.ptx"));
 const TRANSFORMER_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/transformer_ops.ptx"));
 const CODEC_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/codec_ops.ptx"));
+const GEMM_F16_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16.ptx"));
 
 pub struct Q8SoaMatrix {
     pub qs: CudaSlice<i8>,
@@ -103,12 +103,18 @@ pub struct CudaKernels {
     pub layer_norm_f32: CudaFunction,
     pub gelu_tanh_f32: CudaFunction,
     pub clamp_f32: CudaFunction,
+
+    pub gemm_f16_f32_128x128_tn: CudaFunction,
+    pub gemm_f16_f32_128x128_nn: CudaFunction,
+    pub gemm_f16_f32_128x128_nt: CudaFunction,
+    pub gemm_f16_f32_128x64_tn: CudaFunction,
+    pub gemm_f16_f32_128x64_nn: CudaFunction,
+    pub gemm_f16_f32_128x64_nt: CudaFunction,
 }
 
 pub struct CudaRuntime {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    pub blas: CudaBlas,
     pub kernels: CudaKernels,
 
     // Reusable scratchpads (grown on demand, uninitialized).
@@ -137,8 +143,6 @@ impl CudaRuntime {
         // Non-blocking dedicated stream (required for CUDA Graph stream capture).
         let stream = ctx.new_stream()
             .context("failed to create non-blocking CUDA stream")?;
-        let blas = CudaBlas::new(stream.clone())
-            .context("failed to initialize cuBLAS handle")?;
 
         let m_q8 = ctx.load_module(Ptx::from_src(Q8_GEMV_PTX))
             .context("failed to load q8_gemv.ptx")?;
@@ -146,6 +150,8 @@ impl CudaRuntime {
             .context("failed to load transformer_ops.ptx")?;
         let m_co = ctx.load_module(Ptx::from_src(CODEC_OPS_PTX))
             .context("failed to load codec_ops.ptx")?;
+        let m_ge = ctx.load_module(Ptx::from_src(GEMM_F16_PTX))
+            .context("failed to load gemm_f16.ptx")?;
 
         let kernels = CudaKernels {
             q8_0_repack_to_soa: m_q8.load_function("q8_0_repack_to_soa")?,
@@ -204,6 +210,13 @@ impl CudaRuntime {
             layer_norm_f32: m_co.load_function("layer_norm_f32")?,
             gelu_tanh_f32: m_co.load_function("gelu_tanh_f32")?,
             clamp_f32: m_co.load_function("clamp_f32")?,
+
+            gemm_f16_f32_128x128_tn: m_ge.load_function("gemm_f16_f32_128x128_tn")?,
+            gemm_f16_f32_128x128_nn: m_ge.load_function("gemm_f16_f32_128x128_nn")?,
+            gemm_f16_f32_128x128_nt: m_ge.load_function("gemm_f16_f32_128x128_nt")?,
+            gemm_f16_f32_128x64_tn: m_ge.load_function("gemm_f16_f32_128x64_tn")?,
+            gemm_f16_f32_128x64_nn: m_ge.load_function("gemm_f16_f32_128x64_nn")?,
+            gemm_f16_f32_128x64_nt: m_ge.load_function("gemm_f16_f32_128x64_nt")?,
         };
 
         // Pre-allocate modest scratchpads; grown lazily without zero-fill.
@@ -224,7 +237,6 @@ impl CudaRuntime {
         Ok(Self {
             ctx,
             stream,
-            blas,
             kernels,
             w_f16_scratch,
             x_f16_scratch,

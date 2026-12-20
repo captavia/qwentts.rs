@@ -1,16 +1,22 @@
-use crate::cuda::{CudaRuntime, LinearWeight, Q8SoaMatrix};
-use anyhow::Result;
-use cudarc::cublas::{result as cublas_result, sys as cublas_sys, CudaBlas};
+use crate::cuda::{CudaKernels, CudaRuntime, LinearWeight, Q8SoaMatrix};
+use anyhow::{bail, Result};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 use half::f16;
 
-/// Wrapper for cuBLAS gemm_ex with F16 inputs (A, B) and F32 compute & F32 output (C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemmOp {
+    N,
+    T,
+}
+
+/// Pure-PTX WMMA FP16->F32 GEMM (no cuBLAS dependency).
+/// Column-major: C[m, n] = op(A)[m, k] @ op(B)[k, n].
 #[allow(clippy::too_many_arguments)]
-pub fn cublas_gemm_f16_to_f32<A: DevicePtr<f16>, B: DevicePtr<f16>, C: DevicePtrMut<f32>>(
-    blas: &CudaBlas,
+pub fn gemm_f16_to_f32<A: DevicePtr<f16>, B: DevicePtr<f16>, C: DevicePtrMut<f32>>(
+    kernels: &CudaKernels,
     stream: &CudaStream,
-    transa: cublas_sys::cublasOperation_t,
-    transb: cublas_sys::cublasOperation_t,
+    transa: GemmOp,
+    transb: GemmOp,
     m: i32,
     n: i32,
     k: i32,
@@ -21,48 +27,23 @@ pub fn cublas_gemm_f16_to_f32<A: DevicePtr<f16>, B: DevicePtr<f16>, C: DevicePtr
     c: &mut C,
     ldc: i32,
 ) -> Result<()> {
-    let alpha: f32 = 1.0;
-    let beta: f32 = 0.0;
-    let (a_ptr, _ga) = a.device_ptr(stream);
-    let (b_ptr, _gb) = b.device_ptr(stream);
-    let (c_ptr, _gc) = c.device_ptr_mut(stream);
-    unsafe {
-        cublas_result::gemm_ex(
-            *blas.handle(),
-            transa,
-            transb,
-            m,
-            n,
-            k,
-            (&alpha as *const f32).cast(),
-            a_ptr as *const _,
-            cublas_sys::cudaDataType_t::CUDA_R_16F,
-            lda,
-            b_ptr as *const _,
-            cublas_sys::cudaDataType_t::CUDA_R_16F,
-            ldb,
-            (&beta as *const f32).cast(),
-            c_ptr as *mut _,
-            cublas_sys::cudaDataType_t::CUDA_R_32F,
-            ldc,
-            cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-            cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-        )?;
-    }
-    Ok(())
+    gemm_strided_batched_f16_to_f32(
+        kernels, stream, transa, transb, m, n, k, 1.0, a, lda, 0, b, ldb, 0, c, ldc, 0, 1,
+    )
 }
 
-/// Strided batched cuBLAS gemm_ex (F16 inputs, F32 compute, F32 output).
+/// Pure-PTX strided-batched WMMA FP16->F32 GEMM (no cuBLAS dependency).
+/// Column-major: C[m, n] = alpha * op(A)[m, k] @ op(B)[k, n] for each batch in 0..batch_count.
 #[allow(clippy::too_many_arguments)]
-pub fn cublas_gemm_strided_batched_f16_to_f32<
+pub fn gemm_strided_batched_f16_to_f32<
     A: DevicePtr<f16>,
     B: DevicePtr<f16>,
     C: DevicePtrMut<f32>,
 >(
-    blas: &CudaBlas,
+    kernels: &CudaKernels,
     stream: &CudaStream,
-    transa: cublas_sys::cublasOperation_t,
-    transb: cublas_sys::cublasOperation_t,
+    transa: GemmOp,
+    transb: GemmOp,
     m: i32,
     n: i32,
     k: i32,
@@ -78,36 +59,51 @@ pub fn cublas_gemm_strided_batched_f16_to_f32<
     stride_c: i64,
     batch_count: i32,
 ) -> Result<()> {
-    let beta: f32 = 0.0;
+    if m <= 0 || n <= 0 || batch_count <= 0 {
+        return Ok(());
+    }
+    let use_128x128 = batch_count == 1
+        && m >= 128
+        && n >= 96
+        && (m as i64) * (n as i64) >= 128 * 256
+        && !(transa == GemmOp::N && transb == GemmOp::T && m <= 1024);
+
+    let (bm, bn, func) = match (use_128x128, transa, transb) {
+        (true, GemmOp::T, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_tn),
+        (true, GemmOp::N, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nn),
+        (true, GemmOp::N, GemmOp::T) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nt),
+        (false, GemmOp::T, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_tn),
+        (false, GemmOp::N, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nn),
+        (false, GemmOp::N, GemmOp::T) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nt),
+        (_, GemmOp::T, GemmOp::T) => bail!("unsupported GemmOp::(T, T) in pure-PTX WMMA GEMM"),
+    };
+
+    let cfg = LaunchConfig {
+        grid_dim: ((m as u32).div_ceil(bm), (n as u32).div_ceil(bn), batch_count as u32),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
     let (a_ptr, _ga) = a.device_ptr(stream);
     let (b_ptr, _gb) = b.device_ptr(stream);
     let (c_ptr, _gc) = c.device_ptr_mut(stream);
     unsafe {
-        cublas_result::gemm_strided_batched_ex(
-            *blas.handle(),
-            transa,
-            transb,
-            m,
-            n,
-            k,
-            (&alpha as *const f32).cast(),
-            a_ptr as *const _,
-            cublas_sys::cudaDataType_t::CUDA_R_16F,
-            lda,
-            stride_a,
-            b_ptr as *const _,
-            cublas_sys::cudaDataType_t::CUDA_R_16F,
-            ldb,
-            stride_b,
-            (&beta as *const f32).cast(),
-            c_ptr as *mut _,
-            cublas_sys::cudaDataType_t::CUDA_R_32F,
-            ldc,
-            stride_c,
-            batch_count,
-            cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-            cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-        )?;
+        stream
+            .launch_builder(func)
+            .arg(&a_ptr)
+            .arg(&b_ptr)
+            .arg(&c_ptr)
+            .arg(&m)
+            .arg(&n)
+            .arg(&k)
+            .arg(&lda)
+            .arg(&ldb)
+            .arg(&ldc)
+            .arg(&stride_a)
+            .arg(&stride_b)
+            .arg(&stride_c)
+            .arg(&alpha)
+            .launch(cfg)?;
     }
     Ok(())
 }
@@ -604,11 +600,11 @@ pub fn linear_q8_soa_from_f16_x(
                 .launch(cfg)?;
         }
     }
-    cublas_gemm_f16_to_f32(
-        &rt.blas,
+    gemm_f16_to_f32(
+        &rt.kernels,
         &rt.stream,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+        GemmOp::T,
+        GemmOp::N,
         mi,
         t_rows as i32,
         ki,
@@ -626,7 +622,7 @@ pub fn linear_q8_soa_from_f16_x(
 }
 
 /// Linear layer: y[T, M] = x[T, K] @ W^T[K, M] + bias[M].
-/// Uses SoA dp4a GEMV for T=1/2 and dequant-to-F16 + cuBLAS gemm_ex (F32 compute) for T>2.
+/// Uses SoA dp4a GEMV for T=1/2 and dequant-to-F16 + pure-PTX WMMA GEMM (F32 compute) for T>2.
 pub fn linear_q8_soa(
     rt: &mut CudaRuntime,
     w: &Q8SoaMatrix,
@@ -658,11 +654,11 @@ pub fn linear_any(
         LinearWeight::Q8Soa(m) => linear_q8_soa(rt, m, x, bias, y, t_rows),
         LinearWeight::F16 { data, nrows, ncols } => {
             cast_x_to_f16_scratch(rt, x, t_rows * *ncols)?;
-            cublas_gemm_f16_to_f32(
-                &rt.blas,
+            gemm_f16_to_f32(
+                &rt.kernels,
                 &rt.stream,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                GemmOp::T,
+                GemmOp::N,
                 *nrows as i32,
                 t_rows as i32,
                 *ncols as i32,
@@ -1104,9 +1100,9 @@ pub fn cp_qk_rope_attn_q8_soa_f16kv(
     Ok(())
 }
 
-/// cuBLAS strided-batched FP16 Tensor Core GQA causal prefill attention (pos_offset == 0).
+/// Pure-PTX strided-batched FP16 Tensor Core WMMA GQA causal prefill attention (pos_offset == 0).
 #[allow(clippy::too_many_arguments)]
-pub fn gqa_attention_prefill_cublas(
+pub fn gqa_attention_prefill_wmma(
     rt: &CudaRuntime,
     q: &CudaSlice<f32>,
     k_cache: &CudaSlice<f16>,
@@ -1150,11 +1146,11 @@ pub fn gqa_attention_prefill_cublas(
     let stride_kv = (max_seq * head_dim) as i64;
     let stride_q = (group * t * head_dim) as i64;
     let stride_s = (group * t * t) as i64;
-    cublas_gemm_strided_batched_f16_to_f32(
-        &rt.blas,
+    gemm_strided_batched_f16_to_f32(
+        &rt.kernels,
         &rt.stream,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+        GemmOp::T,
+        GemmOp::N,
         ti,
         g_t,
         hdi,
@@ -1186,11 +1182,11 @@ pub fn gqa_attention_prefill_cublas(
             })?;
     }
 
-    cublas_gemm_strided_batched_f16_to_f32(
-        &rt.blas,
+    gemm_strided_batched_f16_to_f32(
+        &rt.kernels,
         &rt.stream,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+        GemmOp::N,
+        GemmOp::N,
         hdi,
         g_t,
         ti,
@@ -1428,11 +1424,11 @@ pub fn conv1d_causal_stateful_f16(
                     shared_mem_bytes: 0,
                 })?;
         }
-        cublas_gemm_f16_to_f32(
-            &rt.blas,
+        gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            GemmOp::T,
+            GemmOp::N,
             ti,
             oci,
             ick as i32,
@@ -1472,11 +1468,11 @@ pub fn conv1d_causal_stateful_f16(
                         shared_mem_bytes: 0,
                     })?;
             }
-            cublas_gemm_f16_to_f32(
-                &rt.blas,
+            gemm_f16_to_f32(
+                &rt.kernels,
                 &rt.stream,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                GemmOp::T,
+                GemmOp::N,
                 cur_i,
                 oci,
                 ick as i32,
@@ -1602,11 +1598,11 @@ pub fn transconv1d_causal_stateful_f16(
             })?;
     }
 
-    cublas_gemm_f16_to_f32(
-        &rt.blas,
+    gemm_f16_to_f32(
+        &rt.kernels,
         &rt.stream,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-        cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+        GemmOp::N,
+        GemmOp::T,
         ock as i32,
         t_ext as i32,
         ici,
@@ -2044,11 +2040,11 @@ pub fn conv1d_causal_f16(
                     .arg(&ni)
                     .launch(cfg)?;
             }
-            cublas_gemm_f16_to_f32(
-                &rt.blas,
+            gemm_f16_to_f32(
+                &rt.kernels,
                 &rt.stream,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                GemmOp::N,
+                GemmOp::N,
                 ti,
                 oci,
                 ici,
@@ -2089,11 +2085,11 @@ pub fn conv1d_causal_f16(
                     .launch(cfg_sl)?;
             }
 
-            cublas_gemm_f16_to_f32(
-                &rt.blas,
+            gemm_f16_to_f32(
+                &rt.kernels,
                 &rt.stream,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                GemmOp::N,
+                GemmOp::N,
                 cur_i,
                 oci,
                 ici,
@@ -2151,11 +2147,11 @@ pub fn conv1d_causal_f16(
                 .launch(cfg)?;
         }
 
-        cublas_gemm_f16_to_f32(
-            &rt.blas,
+        gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            GemmOp::T,
+            GemmOp::N,
             ti,
             oci,
             ick as i32,
@@ -2201,11 +2197,11 @@ pub fn conv1d_causal_f16(
                 .launch(cfg_col)?;
         }
 
-        cublas_gemm_f16_to_f32(
-            &rt.blas,
+        gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            GemmOp::T,
+            GemmOp::N,
             cur_i,
             oci,
             ick as i32,
@@ -2289,11 +2285,11 @@ pub fn transconv1d_causal_f16(
             }
         }
 
-        cublas_gemm_f16_to_f32(
-            &rt.blas,
+        gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+            GemmOp::N,
+            GemmOp::T,
             ock as i32,
             t_in as i32,
             ic as i32,
@@ -2367,11 +2363,11 @@ pub fn transconv1d_causal_f16(
                 .launch(cfg_slice)?;
         }
 
-        cublas_gemm_f16_to_f32(
-            &rt.blas,
+        gemm_f16_to_f32(
+            &rt.kernels,
             &rt.stream,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+            GemmOp::N,
+            GemmOp::T,
             ock as i32,
             hl_i,
             ici,
