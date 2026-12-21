@@ -566,15 +566,17 @@ extern "C" __global__ void dequant_q8_0_soa_to_f16(
 }
 
 extern "C" __global__ void f32_to_f16(const float* __restrict__ src, half* __restrict__ dst, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; idx < static_cast<size_t>(n); idx += stride) {
         dst[idx] = __float2half(src[idx]);
     }
 }
 
 extern "C" __global__ void f16_to_f32(const half* __restrict__ src, float* __restrict__ dst, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; idx < static_cast<size_t>(n); idx += stride) {
         dst[idx] = __half2float(src[idx]);
     }
 }

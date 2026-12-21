@@ -102,6 +102,11 @@ pub struct CudaKernels {
     pub dwconv1d_causal_k7_hist_f32: CudaFunction,
     pub layer_norm_f32: CudaFunction,
     pub gelu_tanh_f32: CudaFunction,
+    pub gelu_erf_f32: CudaFunction,
+    pub relu_inplace_f32: CudaFunction,
+    pub elu_inplace_f32: CudaFunction,
+    pub im2col_1d_reflect_f16: CudaFunction,
+    pub im2col_1d_causal_stride_f16: CudaFunction,
     pub clamp_f32: CudaFunction,
 
     pub gemm_f16_f32_128x128_tn: CudaFunction,
@@ -209,6 +214,11 @@ impl CudaRuntime {
             dwconv1d_causal_k7_hist_f32: m_co.load_function("dwconv1d_causal_k7_hist_f32")?,
             layer_norm_f32: m_co.load_function("layer_norm_f32")?,
             gelu_tanh_f32: m_co.load_function("gelu_tanh_f32")?,
+            gelu_erf_f32: m_co.load_function("gelu_erf_f32")?,
+            relu_inplace_f32: m_co.load_function("relu_inplace_f32")?,
+            elu_inplace_f32: m_co.load_function("elu_inplace_f32")?,
+            im2col_1d_reflect_f16: m_co.load_function("im2col_1d_reflect_f16")?,
+            im2col_1d_causal_stride_f16: m_co.load_function("im2col_1d_causal_stride_f16")?,
             clamp_f32: m_co.load_function("clamp_f32")?,
 
             gemm_f16_f32_128x128_tn: m_ge.load_function("gemm_f16_f32_128x128_tn")?,
@@ -305,6 +315,17 @@ impl CudaRuntime {
             self.codec_gemm_f32 = unsafe { self.stream.alloc::<f32>(elems)? };
         }
         Ok(())
+    }
+
+    /// Returns `(free_bytes, total_bytes)` on the active CUDA device.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.ctx.bind_to_thread()?;
+        Ok(self.ctx.mem_get_info()?)
+    }
+
+    /// Returns the active CUDA device name.
+    pub fn device_name(&self) -> Result<String> {
+        Ok(self.ctx.name()?)
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>> {

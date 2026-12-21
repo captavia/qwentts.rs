@@ -362,16 +362,124 @@ extern "C" __global__ void layer_norm_f32(
 
 // GELU tanh approximation matching ggml_gelu.
 extern "C" __global__ void gelu_tanh_f32(float* __restrict__ x, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < static_cast<size_t>(n); i += stride) {
         const float v = x[i];
         x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
     }
 }
 
 extern "C" __global__ void clamp_f32(float* __restrict__ x, int n, float lo, float hi) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < static_cast<size_t>(n); i += stride) {
         x[i] = fminf(fmaxf(x[i], lo), hi);
+    }
+}
+
+// Symmetric reflect-padded 1D im2col with T-tiling (ECAPA-TDNN):
+//   x_ct:    [IC, T] F32 (channel-major)
+//   col_f16: [t_tile, IC * K] F16 (row-major)
+//   pad = (K - 1) * dilation / 2 on each side.
+extern "C" __global__ void im2col_1d_reflect_f16(
+    const float* __restrict__ x_ct,
+    half* __restrict__ col_f16,
+    int IC,
+    int T,
+    int K,
+    int dilation,
+    int t_start,
+    int t_tile
+) {
+    const int ick = IC * K;
+    const int pad = ((K - 1) * dilation) / 2;
+    const size_t total = static_cast<size_t>(t_tile) * static_cast<size_t>(ick);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    for (; idx < total; idx += stride) {
+        const int local_t = static_cast<int>(idx / ick);
+        const int rem = static_cast<int>(idx - static_cast<size_t>(local_t) * ick);
+        const int ic = rem / K;
+        const int k = rem - ic * K;
+        int src_t = (t_start + local_t) - pad + k * dilation;
+        if (T <= 1) {
+            src_t = 0;
+        } else {
+            while (src_t < 0 || src_t >= T) {
+                if (src_t < 0) src_t = -src_t;
+                else src_t = 2 * (T - 1) - src_t;
+            }
+        }
+        col_f16[idx] = __float2half(x_ct[static_cast<size_t>(ic) * T + src_t]);
+    }
+}
+
+// Causal strided 1D im2col with T-tiling (SEANet encoder & downsample):
+//   x_ct:    [IC, T_in] F32 (channel-major)
+//   col_f16: [t_tile, IC * K] F16 (row-major)
+//   pad_mode: 0 = constant zero, 1 = replicate edge.
+//   padding_tot = (K - 1) * dilation + 1 - S.
+extern "C" __global__ void im2col_1d_causal_stride_f16(
+    const float* __restrict__ x_ct,
+    half* __restrict__ col_f16,
+    int IC,
+    int T_in,
+    int K,
+    int dilation,
+    int stride_s,
+    int pad_mode,
+    int t_out_start,
+    int t_tile
+) {
+    const int ick = IC * K;
+    const int pad_tot = (K - 1) * dilation + 1 - stride_s;
+    const size_t total = static_cast<size_t>(t_tile) * static_cast<size_t>(ick);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    for (; idx < total; idx += gstride) {
+        const int local_t = static_cast<int>(idx / ick);
+        const int rem = static_cast<int>(idx - static_cast<size_t>(local_t) * ick);
+        const int ic = rem / K;
+        const int k = rem - ic * K;
+        int src_t = (t_out_start + local_t) * stride_s - pad_tot + k * dilation;
+        float val = 0.0f;
+        if (pad_mode == 1) {
+            if (src_t < 0) src_t = 0;
+            else if (src_t >= T_in) src_t = T_in - 1;
+            val = x_ct[static_cast<size_t>(ic) * T_in + src_t];
+        } else if (src_t >= 0 && src_t < T_in) {
+            val = x_ct[static_cast<size_t>(ic) * T_in + src_t];
+        }
+        col_f16[idx] = __float2half(val);
+    }
+}
+
+extern "C" __global__ void relu_inplace_f32(float* __restrict__ x, int n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < static_cast<size_t>(n); i += stride) {
+        x[i] = fmaxf(x[i], 0.0f);
+    }
+}
+
+extern "C" __global__ void elu_inplace_f32(float* __restrict__ x, int n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < static_cast<size_t>(n); i += stride) {
+        const float v = x[i];
+        x[i] = (v > 0.0f) ? v : expm1f(v);
+    }
+}
+
+// Exact GELU using erff (matches Mimi encoder transformer).
+extern "C" __global__ void gelu_erf_f32(float* __restrict__ x, int n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < static_cast<size_t>(n); i += stride) {
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
     }
 }

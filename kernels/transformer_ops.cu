@@ -1265,9 +1265,11 @@ extern "C" __global__ void add_bias_ch_first_f32(
     int C,
     int T
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < C * T) {
-        x[idx] += bias[idx / T];
+    const size_t total = static_cast<size_t>(C) * static_cast<size_t>(T);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        x[idx] += bias[idx / static_cast<size_t>(T)];
     }
 }
 

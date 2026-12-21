@@ -2549,3 +2549,339 @@ pub fn clamp_f32(
     }
     Ok(())
 }
+
+pub fn relu_inplace_f32(rt: &CudaRuntime, x: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+    let ni = n as i32;
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: ((n as u32).div_ceil(threads).min(65535), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.relu_inplace_f32)
+            .arg(x)
+            .arg(&ni)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+pub fn elu_inplace_f32(rt: &CudaRuntime, x: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+    let ni = n as i32;
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: ((n as u32).div_ceil(threads).min(65535), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.elu_inplace_f32)
+            .arg(x)
+            .arg(&ni)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+pub fn gelu_erf_f32(rt: &CudaRuntime, x: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+    let ni = n as i32;
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: ((n as u32).div_ceil(threads).min(65535), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.gelu_erf_f32)
+            .arg(x)
+            .arg(&ni)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Reflect-padded 1D Conv (stride=1) for ECAPA-TDNN, channel-major [IC, T] -> [OC, T].
+/// Weight layout: F16 [OC, IC, K] row-major.
+pub fn conv1d_reflect_f16(
+    rt: &mut CudaRuntime,
+    x_ct: &CudaSlice<f32>,
+    w_f16: &CudaSlice<f16>,
+    bias: &CudaSlice<f32>,
+    y_ct: &mut CudaSlice<f32>,
+    ic: usize,
+    oc: usize,
+    k: usize,
+    dilation: usize,
+    t: usize,
+) -> Result<()> {
+    let ick = ic * k;
+    let ici = ic as i32;
+    let oci = oc as i32;
+    let ki = k as i32;
+    let di = dilation as i32;
+    let ti = t as i32;
+    let threads = 256u32;
+    let max_col_elems = 16_000_000usize; // 32 MB F16 cap
+    let tile_t = (max_col_elems / ick.max(1)).clamp(1, t);
+
+    if tile_t == t {
+        rt.ensure_codec_col_f16(t * ick)?;
+        let total = (t * ick) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let t_start_i = 0i32;
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.im2col_1d_reflect_f16)
+                .arg(x_ct)
+                .arg(&mut rt.codec_col_f16)
+                .arg(&ici)
+                .arg(&ti)
+                .arg(&ki)
+                .arg(&di)
+                .arg(&t_start_i)
+                .arg(&ti)
+                .launch(cfg)?;
+        }
+        gemm_f16_to_f32(
+            &rt.kernels,
+            &rt.stream,
+            GemmOp::T,
+            GemmOp::N,
+            ti,
+            oci,
+            ick as i32,
+            &rt.codec_col_f16,
+            ick as i32,
+            w_f16,
+            ick as i32,
+            y_ct,
+            ti,
+        )?;
+        add_bias_ch_first_f32(rt, y_ct, bias, oc, t)?;
+        return Ok(());
+    }
+
+    rt.ensure_codec_col_f16(tile_t * ick)?;
+    rt.ensure_codec_tile_f32(oc * tile_t)?;
+    let mut t_start = 0usize;
+    while t_start < t {
+        let cur = (t - t_start).min(tile_t);
+        let cur_i = cur as i32;
+        let t_start_i = t_start as i32;
+
+        let total_col = (cur * ick) as u32;
+        let cfg_col = LaunchConfig {
+            grid_dim: (total_col.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.im2col_1d_reflect_f16)
+                .arg(x_ct)
+                .arg(&mut rt.codec_col_f16)
+                .arg(&ici)
+                .arg(&ti)
+                .arg(&ki)
+                .arg(&di)
+                .arg(&t_start_i)
+                .arg(&cur_i)
+                .launch(cfg_col)?;
+        }
+        gemm_f16_to_f32(
+            &rt.kernels,
+            &rt.stream,
+            GemmOp::T,
+            GemmOp::N,
+            cur_i,
+            oci,
+            ick as i32,
+            &rt.codec_col_f16,
+            ick as i32,
+            w_f16,
+            ick as i32,
+            &mut rt.codec_tile_f32,
+            cur_i,
+        )?;
+        let total_out = (oc * cur) as u32;
+        let cfg_out = LaunchConfig {
+            grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.scatter_ct_tile_bias_f32)
+                .arg(&rt.codec_tile_f32)
+                .arg(bias)
+                .arg(&mut *y_ct)
+                .arg(&oci)
+                .arg(&ti)
+                .arg(&t_start_i)
+                .arg(&cur_i)
+                .launch(cfg_out)?;
+        }
+        t_start += cur;
+    }
+    Ok(())
+}
+
+/// Causal strided 1D Conv for SEANet encoder & downsample, channel-major [IC, T_in] -> [OC, ceil(T_in/stride)].
+/// `pad_mode`: 0 = constant zero, 1 = replicate edge.
+/// `bias`: optional (if `None`, pass zero bias buffer or skip add_bias).
+pub fn conv1d_causal_stride_f16(
+    rt: &mut CudaRuntime,
+    x_ct: &CudaSlice<f32>,
+    w_f16: &CudaSlice<f16>,
+    bias: Option<&CudaSlice<f32>>,
+    y_ct: &mut CudaSlice<f32>,
+    ic: usize,
+    oc: usize,
+    k: usize,
+    dilation: usize,
+    stride: usize,
+    pad_mode: i32,
+    t_in: usize,
+) -> Result<()> {
+    let t_out = t_in.div_ceil(stride);
+    let ick = ic * k;
+    let ici = ic as i32;
+    let oci = oc as i32;
+    let ki = k as i32;
+    let di = dilation as i32;
+    let si = stride as i32;
+    let tii = t_in as i32;
+    let toi = t_out as i32;
+    let threads = 256u32;
+    let max_col_elems = 16_000_000usize; // 32 MB F16 cap
+    let tile_t = (max_col_elems / ick.max(1)).clamp(1, t_out);
+
+    if tile_t == t_out {
+        rt.ensure_codec_col_f16(t_out * ick)?;
+        let total = (t_out * ick) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let t_start_i = 0i32;
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.im2col_1d_causal_stride_f16)
+                .arg(x_ct)
+                .arg(&mut rt.codec_col_f16)
+                .arg(&ici)
+                .arg(&tii)
+                .arg(&ki)
+                .arg(&di)
+                .arg(&si)
+                .arg(&pad_mode)
+                .arg(&t_start_i)
+                .arg(&toi)
+                .launch(cfg)?;
+        }
+        gemm_f16_to_f32(
+            &rt.kernels,
+            &rt.stream,
+            GemmOp::T,
+            GemmOp::N,
+            toi,
+            oci,
+            ick as i32,
+            &rt.codec_col_f16,
+            ick as i32,
+            w_f16,
+            ick as i32,
+            y_ct,
+            toi,
+        )?;
+        if let Some(b) = bias {
+            add_bias_ch_first_f32(rt, y_ct, b, oc, t_out)?;
+        }
+        return Ok(());
+    }
+
+    rt.ensure_codec_col_f16(tile_t * ick)?;
+    rt.ensure_codec_tile_f32(oc * tile_t)?;
+    let zero_bias = if bias.is_none() {
+        Some(rt.stream.alloc_zeros::<f32>(oc)?)
+    } else {
+        None
+    };
+    let bias_arg: &CudaSlice<f32> = match (bias, zero_bias.as_ref()) {
+        (Some(b), _) => b,
+        (None, Some(z)) => z,
+        _ => unreachable!(),
+    };
+    let mut t_start = 0usize;
+    while t_start < t_out {
+        let cur = (t_out - t_start).min(tile_t);
+        let cur_i = cur as i32;
+        let t_start_i = t_start as i32;
+
+        let total_col = (cur * ick) as u32;
+        let cfg_col = LaunchConfig {
+            grid_dim: (total_col.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.im2col_1d_causal_stride_f16)
+                .arg(x_ct)
+                .arg(&mut rt.codec_col_f16)
+                .arg(&ici)
+                .arg(&tii)
+                .arg(&ki)
+                .arg(&di)
+                .arg(&si)
+                .arg(&pad_mode)
+                .arg(&t_start_i)
+                .arg(&cur_i)
+                .launch(cfg_col)?;
+        }
+        gemm_f16_to_f32(
+            &rt.kernels,
+            &rt.stream,
+            GemmOp::T,
+            GemmOp::N,
+            cur_i,
+            oci,
+            ick as i32,
+            &rt.codec_col_f16,
+            ick as i32,
+            w_f16,
+            ick as i32,
+            &mut rt.codec_tile_f32,
+            cur_i,
+        )?;
+        let total_out = (oc * cur) as u32;
+        let cfg_out = LaunchConfig {
+            grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.scatter_ct_tile_bias_f32)
+                .arg(&rt.codec_tile_f32)
+                .arg(bias_arg)
+                .arg(&mut *y_ct)
+                .arg(&oci)
+                .arg(&toi)
+                .arg(&t_start_i)
+                .arg(&cur_i)
+                .launch(cfg_out)?;
+        }
+        t_start += cur;
+    }
+    Ok(())
+}

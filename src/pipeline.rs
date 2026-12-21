@@ -18,6 +18,7 @@ pub struct EngineConfig {
     pub codec_model: PathBuf,
     pub device_id: usize,
     pub max_seq_len: usize,
+    pub quiet: bool,
 }
 
 impl EngineConfig {
@@ -27,6 +28,7 @@ impl EngineConfig {
             codec_model: codec_model.into(),
             device_id: 0,
             max_seq_len: 4096,
+            quiet: false,
         }
     }
 }
@@ -67,8 +69,10 @@ pub struct SynthesizeRequest {
 
 #[derive(Debug, Clone)]
 pub enum SynthesizeEvent {
+    PromptBuilt { t_ctx: usize, elapsed_ms: f64 },
     PrefillDone { t_ctx: usize, elapsed_ms: f64 },
-    FrameGenerated { step: usize, c0: i32 },
+    FrameGenerated { step: usize, c0: i32, elapsed_ms: f64 },
+    CodecStarted { n_frames: usize },
     AudioReady { n_samples: usize, sample_rate: u32 },
 }
 
@@ -97,6 +101,7 @@ pub struct TtsEngine {
     rt: CudaRuntime,
     talker_gf: GgufFile,
     tok: BpeTokenizer,
+    quiet: bool,
     pub talker: TalkerModel,
     pub code_predictor: CodePredictorModel,
     pub codec_decoder: CodecDecoder,
@@ -129,24 +134,49 @@ impl TtsEngine {
         let codec_gf = GgufFile::open(&cfg.codec_model)?;
         let codec_decoder = CodecDecoder::load(&rt, &codec_gf)?;
 
-        eprintln!(
-            "[Engine] Loaded in {:.1} ms (talker={} {} {}L, code_pred={}L, codec_tfm={}L)",
-            t0.elapsed().as_secs_f64() * 1000.0,
-            talker.model_size,
-            talker.model_type,
-            talker.num_layers,
-            code_predictor.num_layers,
-            codec_decoder.tfm_layers
-        );
+        if !cfg.quiet {
+            eprintln!(
+                "[Engine] Loaded in {:.1} ms (talker={} {} {}L, code_pred={}L, codec_tfm={}L)",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                talker.model_size,
+                talker.model_type,
+                talker.num_layers,
+                code_predictor.num_layers,
+                codec_decoder.tfm_layers
+            );
+        }
 
         Ok(Self {
             rt,
             talker_gf,
             tok,
+            quiet: cfg.quiet,
             talker,
             code_predictor,
             codec_decoder,
         })
+    }
+
+    /// Returns `(free_bytes, total_bytes)` on the active CUDA device.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.rt.mem_info()
+    }
+
+    /// Returns the active CUDA device name.
+    pub fn device_name(&self) -> Result<String> {
+        self.rt.device_name()
+    }
+
+    /// Short human-readable summary of loaded models.
+    pub fn model_info_summary(&self) -> String {
+        format!(
+            "talker={} {} {}L | cp={}L | codec_tfm={}L",
+            self.talker.model_size,
+            self.talker.model_type,
+            self.talker.num_layers,
+            self.code_predictor.num_layers,
+            self.codec_decoder.tfm_layers
+        )
     }
 
     pub fn default_sampling(&self) -> SamplingParams {
@@ -216,14 +246,23 @@ impl TtsEngine {
         )?;
         stats.prompt_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
-        eprintln!(
-            "[Prompt] Built: {} ids, N_text={}, T_ctx={}, T_trailing={}, icl={}",
-            prompt.prompt_ids.len(),
-            prompt.n_text,
-            prompt.t_ctx,
-            prompt.t_trailing,
-            !ref_text.is_empty() && ref_codes.is_some()
-        );
+        if !self.quiet {
+            eprintln!(
+                "[Prompt] Built: {} ids, N_text={}, T_ctx={}, T_trailing={}, icl={}",
+                prompt.prompt_ids.len(),
+                prompt.n_text,
+                prompt.t_ctx,
+                prompt.t_trailing,
+                !ref_text.is_empty() && ref_codes.is_some()
+            );
+        }
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(SynthesizeEvent::PromptBuilt {
+                t_ctx: prompt.t_ctx,
+                elapsed_ms: stats.prompt_build_ms,
+            });
+        }
 
         if let Some(ref dump_dir) = req.dump_dir {
             fs::create_dir_all(dump_dir)?;
@@ -286,11 +325,13 @@ impl TtsEngine {
             let subseq_base = subseq_counter;
             subseq_counter += 1;
 
-            if step < 4 {
+            if !self.quiet && step < 4 {
                 eprintln!("[Sample] step={step} c0={c0} u={u0:.8} subseq={subseq_base}");
             }
             if c0 == eos_id {
-                eprintln!("[Pipeline] EOS at step {step}");
+                if !self.quiet {
+                    eprintln!("[Pipeline] EOS at step {step}");
+                }
                 break;
             }
 
@@ -313,7 +354,11 @@ impl TtsEngine {
             history.push(c0);
 
             if let Some(cb) = on_event.as_deref_mut() {
-                cb(SynthesizeEvent::FrameGenerated { step, c0 });
+                cb(SynthesizeEvent::FrameGenerated {
+                    step,
+                    c0,
+                    elapsed_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                });
             }
 
             if step + 1 < sp.max_new_tokens {
@@ -360,6 +405,9 @@ impl TtsEngine {
                     dst_row[t] = frame[k];
                 }
             }
+            if let Some(cb) = on_event.as_deref_mut() {
+                cb(SynthesizeEvent::CodecStarted { n_frames: t_gen });
+            }
             let t_codec = Instant::now();
             let audio = self
                 .codec_decoder
@@ -383,20 +431,22 @@ impl TtsEngine {
             });
         }
 
-        eprintln!(
-            "[Perf] build={:.1}ms prefill={:.1}ms talker={:.1}ms ({:.2}ms/f) cp={:.1}ms ({:.2}ms/f) codec={:.1}ms total={:.1}ms frames={} audio={:.2}s RTF={:.3}",
-            stats.prompt_build_ms,
-            stats.prefill_ms,
-            stats.talker_decode_ms,
-            if stats.n_frames > 0 { stats.talker_decode_ms / stats.n_frames as f64 } else { 0.0 },
-            stats.code_predictor_ms,
-            if stats.n_frames > 0 { stats.code_predictor_ms / stats.n_frames as f64 } else { 0.0 },
-            stats.codec_decode_ms,
-            stats.total_ms,
-            stats.n_frames,
-            stats.audio_sec,
-            stats.rtf,
-        );
+        if !self.quiet {
+            eprintln!(
+                "[Perf] build={:.1}ms prefill={:.1}ms talker={:.1}ms ({:.2}ms/f) cp={:.1}ms ({:.2}ms/f) codec={:.1}ms total={:.1}ms frames={} audio={:.2}s RTF={:.3}",
+                stats.prompt_build_ms,
+                stats.prefill_ms,
+                stats.talker_decode_ms,
+                if stats.n_frames > 0 { stats.talker_decode_ms / stats.n_frames as f64 } else { 0.0 },
+                stats.code_predictor_ms,
+                if stats.n_frames > 0 { stats.code_predictor_ms / stats.n_frames as f64 } else { 0.0 },
+                stats.codec_decode_ms,
+                stats.total_ms,
+                stats.n_frames,
+                stats.audio_sec,
+                stats.rtf,
+            );
+        }
 
         Ok(SynthesizeResult {
             samples,

@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod bpe;
 pub mod cli;
 pub mod cuda;
@@ -6,6 +7,7 @@ pub mod model;
 pub mod philox;
 pub mod pipeline;
 pub mod prompt;
+pub mod ref_store;
 pub mod sampling;
 pub mod server;
 pub mod tui;

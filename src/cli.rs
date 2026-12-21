@@ -1,10 +1,17 @@
+use crate::audio::load_wav_24k_mono;
+use crate::gguf::GgufFile;
+use crate::model::codec_encoder::CodecEncoder;
+use crate::model::speaker_encoder::SpeakerEncoder;
 use crate::pipeline::{EngineConfig, SynthesizeRequest, TtsEngine, VoiceCloneRef};
+use crate::ref_store::{load_voice_clone_ref, save_voice_ref, validate_voice_name, DEFAULT_REF_DIR};
 use crate::wav::{read_rvq_file, read_spk_file, write_wav_pcm16};
+use crate::cuda::CudaRuntime;
 use anyhow::{bail, Result};
 use clap::Args;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug, Args)]
 pub struct SynthArgs {
@@ -35,6 +42,14 @@ pub struct SynthArgs {
     /// Style instruction (VoiceDesign / CustomVoice models)
     #[arg(long)]
     pub instruct: Option<String>,
+
+    /// Reference preset name loaded from --ref-dir (loads <name>.{spk,rvq,txt})
+    #[arg(long = "ref")]
+    pub ref_name: Option<String>,
+
+    /// Directory containing voice presets (<name>.{spk,rvq,txt})
+    #[arg(long, default_value = DEFAULT_REF_DIR)]
+    pub ref_dir: PathBuf,
 
     /// Reference speaker embedding (.spk) for voice cloning
     #[arg(long)]
@@ -156,7 +171,14 @@ pub fn run_synth(args: SynthArgs) -> Result<()> {
         bail!("input text is empty");
     }
 
-    let voice_clone = if let Some(ref spk_path) = args.ref_spk {
+    let voice_clone = if let Some(ref name) = args.ref_name {
+        let (spk, codes, frames, ref_txt) = load_voice_clone_ref(&args.ref_dir, name)?;
+        Some(VoiceCloneRef {
+            ref_spk_emb: spk,
+            ref_codes: Some((codes, frames)),
+            ref_text: Some(args.ref_text.clone().unwrap_or(ref_txt)),
+        })
+    } else if let Some(ref spk_path) = args.ref_spk {
         let spk = read_spk_file(spk_path)?;
         let ref_codes = if let Some(ref rvq_path) = args.ref_rvq {
             Some(read_rvq_file(rvq_path, engine.talker.num_code_groups, 11)?)
@@ -219,5 +241,100 @@ pub fn run_synth(args: SynthArgs) -> Result<()> {
         res.stats.audio_sec,
         res.stats.rtf
     );
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+pub struct AddRefArgs {
+    /// Path to talker Base GGUF model (contains spk_enc.* weights)
+    #[arg(short, long)]
+    pub model: PathBuf,
+
+    /// Path to 12 Hz codec GGUF model (contains tok_enc.* weights)
+    #[arg(short, long)]
+    pub codec: PathBuf,
+
+    /// Preset name (saved as <ref-dir>/<name>.{spk,rvq,txt})
+    #[arg(short, long)]
+    pub name: String,
+
+    /// Path to reference WAV file (only .wav supported; no automatic conversion)
+    #[arg(short, long)]
+    pub audio: PathBuf,
+
+    /// Reference transcript text (conflicts with --text-file)
+    #[arg(short, long, conflicts_with = "text_file")]
+    pub text: Option<String>,
+
+    /// Path to UTF-8 file containing reference transcript text
+    #[arg(long)]
+    pub text_file: Option<PathBuf>,
+
+    /// Output directory for voice presets
+    #[arg(long, default_value = DEFAULT_REF_DIR)]
+    pub ref_dir: PathBuf,
+
+    /// CUDA device index
+    #[arg(long, default_value_t = 0)]
+    pub device: usize,
+}
+
+pub fn run_add_ref(args: AddRefArgs) -> Result<()> {
+    validate_voice_name(&args.name)?;
+
+    let ref_text = match (args.text, args.text_file) {
+        (Some(t), None) => t.trim().to_string(),
+        (None, Some(path)) => fs::read_to_string(&path)?.trim().to_string(),
+        (None, None) => bail!("either --text or --text-file is required for add-ref"),
+        _ => unreachable!(),
+    };
+    if ref_text.is_empty() {
+        bail!("reference transcript text cannot be empty");
+    }
+
+    // Validate & load WAV strictly (rejects non-WAV before initializing CUDA/models).
+    let audio_24k = load_wav_24k_mono(&args.audio)?;
+    if audio_24k.len() < 1920 {
+        bail!(
+            "reference audio is too short ({} samples @ 24kHz, need at least 1920)",
+            audio_24k.len()
+        );
+    }
+
+    let t0 = Instant::now();
+    let mut rt = CudaRuntime::new(args.device)?;
+    let talker_gf = GgufFile::open(&args.model)?;
+    let codec_gf = GgufFile::open(&args.codec)?;
+
+    eprintln!("[AddRef] Loading SpeakerEncoder from {} ...", args.model.display());
+    let spk_enc = SpeakerEncoder::load(&rt, &talker_gf)?;
+    eprintln!("[AddRef] Loading CodecEncoder from {} ...", args.codec.display());
+    let codec_enc = CodecEncoder::load(&rt, &codec_gf)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t_spk = Instant::now();
+    let spk_emb = spk_enc.extract_from_audio_24k(&mut rt, &audio_24k)?;
+    let spk_ms = t_spk.elapsed().as_secs_f64() * 1000.0;
+
+    let t_rvq = Instant::now();
+    let (rvq_codes, rvq_frames) = codec_enc.encode_audio_24k(&mut rt, &audio_24k)?;
+    let rvq_ms = t_rvq.elapsed().as_secs_f64() * 1000.0;
+
+    let (spk_path, rvq_path, txt_path) =
+        save_voice_ref(&args.ref_dir, &args.name, &spk_emb, &rvq_codes, &ref_text)?;
+
+    eprintln!(
+        "[AddRef] Saved preset '{}' ({:.2}s audio, {} spk-dim, {} rvq frames | load={:.0}ms spk={:.0}ms rvq={:.0}ms)",
+        args.name,
+        audio_24k.len() as f64 / 24_000.0,
+        spk_emb.len(),
+        rvq_frames,
+        load_ms,
+        spk_ms,
+        rvq_ms,
+    );
+    eprintln!("  -> {}", spk_path.display());
+    eprintln!("  -> {}", rvq_path.display());
+    eprintln!("  -> {}", txt_path.display());
     Ok(())
 }
