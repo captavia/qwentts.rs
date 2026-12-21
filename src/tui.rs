@@ -28,7 +28,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem,
 use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -203,8 +203,12 @@ struct AppState {
 
     show_input: bool,
     input_buf: String,
+    input_cursor: usize,
+    last_input: String,
     lang_idx: usize,
     show_help: bool,
+
+    playing: Option<(Child, String)>,
 
     sampling: SamplingParams,
     default_sampling: SamplingParams,
@@ -244,13 +248,143 @@ impl AppState {
             active_job: None,
             show_input: false,
             input_buf: String::new(),
+            input_cursor: 0,
+            last_input: String::new(),
             lang_idx: 0,
             show_help: false,
+            playing: None,
             sampling: default_sampling.clone(),
             default_sampling,
             sampling_dirty: false,
             cfg_idx: 0,
             should_quit: false,
+        }
+    }
+
+    fn input_char_len(&self) -> usize {
+        self.input_buf.chars().count()
+    }
+
+    fn input_byte_idx(&self, char_idx: usize) -> usize {
+        if char_idx == 0 {
+            return 0;
+        }
+        self.input_buf
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input_buf.len())
+    }
+
+    fn input_insert_char(&mut self, c: char) {
+        let len = self.input_char_len();
+        if self.input_cursor > len {
+            self.input_cursor = len;
+        }
+        let b = self.input_byte_idx(self.input_cursor);
+        self.input_buf.insert(b, c);
+        self.input_cursor += 1;
+    }
+
+    fn input_backspace(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let len = self.input_char_len();
+        if self.input_cursor > len {
+            self.input_cursor = len;
+        }
+        let start = self.input_byte_idx(self.input_cursor - 1);
+        let end = self.input_byte_idx(self.input_cursor);
+        self.input_buf.replace_range(start..end, "");
+        self.input_cursor -= 1;
+    }
+
+    fn input_delete(&mut self) {
+        let len = self.input_char_len();
+        if self.input_cursor >= len {
+            return;
+        }
+        let start = self.input_byte_idx(self.input_cursor);
+        let end = self.input_byte_idx(self.input_cursor + 1);
+        self.input_buf.replace_range(start..end, "");
+    }
+
+    fn input_delete_prev_word(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input_buf.chars().collect();
+        let mut target = self.input_cursor.min(chars.len());
+        while target > 0 && chars[target - 1].is_whitespace() {
+            target -= 1;
+        }
+        while target > 0 && !chars[target - 1].is_whitespace() {
+            target -= 1;
+        }
+        let start = self.input_byte_idx(target);
+        let end = self.input_byte_idx(self.input_cursor.min(chars.len()));
+        self.input_buf.replace_range(start..end, "");
+        self.input_cursor = target;
+    }
+
+    fn input_clear_to_start(&mut self) {
+        if self.input_cursor == 0 {
+            self.input_buf.clear();
+            return;
+        }
+        let end = self.input_byte_idx(self.input_cursor);
+        self.input_buf.replace_range(0..end, "");
+        self.input_cursor = 0;
+    }
+
+    fn input_clear_to_end(&mut self) {
+        let start = self.input_byte_idx(self.input_cursor);
+        self.input_buf.truncate(start);
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing.is_some()
+    }
+
+    fn poll_playback(&mut self) {
+        let done = match self.playing.as_mut() {
+            Some((child, _)) => !matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if done {
+            self.playing = None;
+        }
+    }
+
+    fn stop_playback(&mut self) -> bool {
+        let Some((mut child, label)) = self.playing.take() else {
+            return false;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.status_line = format!("Stopped playback: {label}");
+            return true;
+        }
+        false
+    }
+
+    fn start_playback(&mut self, path: &PathBuf) {
+        let _ = self.stop_playback();
+        match play_wav_best_effort(path) {
+            Ok((child, msg)) => {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("audio.wav")
+                    .to_string();
+                self.playing = child.map(|c| (c, label));
+                self.status_line = msg;
+            }
+            Err(e) => {
+                self.last_error = Some(format!("{e}"));
+            }
         }
     }
 
@@ -413,30 +547,36 @@ fn local_hms() -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn play_wav_best_effort(path: &PathBuf) -> Result<String> {
+fn play_wav_best_effort(path: &PathBuf) -> Result<(Option<Child>, String)> {
     let escaped = path.display().to_string().replace('\'', "''");
     let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
     match Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
     {
-        Ok(_) => Ok(format!("Playing via PowerShell: {}", path.display())),
-        Err(_) => Ok(format!("Failed to launch PowerShell player. File: {}", path.display())),
+        Ok(child) => Ok((Some(child), format!("Playing via PowerShell: {}", path.display()))),
+        Err(_) => Ok((None, format!("Failed to launch PowerShell player. File: {}", path.display()))),
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn play_wav_best_effort(path: &PathBuf) -> Result<String> {
+fn play_wav_best_effort(path: &PathBuf) -> Result<(Option<Child>, String)> {
     for (bin, args) in [("aplay", vec!["-q"]), ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"])] {
-        let ok = Command::new(bin)
+        if let Ok(child) = Command::new(bin)
             .args(&args)
             .arg(path)
-            .spawn();
-        if ok.is_ok() {
-            return Ok(format!("Playing via {bin}: {}", path.display()));
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Ok((Some(child), format!("Playing via {bin}: {}", path.display())));
         }
     }
-    Ok(format!("No audio player found (aplay/ffplay). File: {}", path.display()))
+    Ok((None, format!("No audio player found (aplay/ffplay). File: {}", path.display())))
 }
 
 fn spawn_engine_worker(
@@ -575,7 +715,7 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &mut AppState) {
     app.hit.tab_history = Rect::new(x0.saturating_add(13), area.y, 11, 1); // " 2 History "
     app.hit.tab_device = Rect::new(x0.saturating_add(25), area.y, 10, 1); // " 3 Device "
 
-    let line = Line::from(vec![
+    let mut top_spans = vec![
         Span::styled(
             " QWENTTS-RS ",
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
@@ -588,14 +728,28 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &mut AppState) {
         tab_span("3 Device", app.tab == Tab::Device),
         Span::styled("  │  ", Style::default().fg(BORDER)),
         status_dot,
-        Span::styled(truncate_chars(&app.device_name, 28), Style::default().fg(MUTED)),
-    ]);
+    ];
+    if app.is_playing() {
+        top_spans.push(Span::styled(
+            "♪ PLAYING ",
+            Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+        ));
+    }
+    top_spans.push(Span::styled(
+        truncate_chars(&app.device_name, 28),
+        Style::default().fg(MUTED),
+    ));
+    let line = Line::from(top_spans);
     let p = Paragraph::new(line).style(Style::default().bg(BG).fg(TEXT));
     f.render_widget(p, area);
 }
 
 fn render_bottom_bar(f: &mut Frame, area: Rect, app: &AppState) {
-    let keys = " [I] Synth  [↑↓/jk] Voice  [R] Reload Refs  [1/2/3] Tabs  [?] Help  [Q] Quit";
+    let mut keys = String::from(" [I] Synth  ");
+    if app.is_playing() {
+        keys.push_str("[Space/S] Stop  ");
+    }
+    keys.push_str("[↑↓/jk] Select  [R] Reload Refs  [1/2/3] Tabs  [?] Help  [Q] Quit");
     let status = if let Some(ref e) = app.last_error {
         Span::styled(format!("  ERR: {}", truncate_chars(e, 42)), Style::default().fg(ERR))
     } else {
@@ -896,7 +1050,7 @@ fn render_overview(f: &mut Frame, area: Rect, app: &mut AppState) {
 }
 
 fn render_history(f: &mut Frame, area: Rect, app: &mut AppState) {
-    let block = panel_block("HISTORY (P: play selected, ↑↓: select)", true);
+    let block = panel_block("HISTORY (P: play, Space/S: stop, ↑↓/Click: select)", true);
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.hit.history_list = inner;
@@ -1106,7 +1260,7 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 }
 
 fn render_input_modal(f: &mut Frame, app: &AppState) {
-    let popup = centered_rect(76, 8, f.area());
+    let popup = centered_rect(80, 10, f.area());
     f.render_widget(Clear, popup);
     let title = format!(
         " SYNTHESIZE  |  Voice: {}  |  Lang: {} (Tab)  |  {} ",
@@ -1123,19 +1277,72 @@ fn render_input_modal(f: &mut Frame, app: &AppState) {
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let len = app.input_char_len();
+    let cur = app.input_cursor.min(len);
+    let b_cur = app.input_byte_idx(cur);
+    let before = &app.input_buf[..b_cur];
+    let mut input_spans = vec![Span::styled(
+        before,
+        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+    )];
+    if cur < len {
+        let b_next = app.input_byte_idx(cur + 1);
+        input_spans.push(Span::styled(
+            &app.input_buf[b_cur..b_next],
+            Style::default()
+                .fg(BG)
+                .bg(MINT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        input_spans.push(Span::styled(
+            &app.input_buf[b_next..],
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        input_spans.push(Span::styled("█", Style::default().fg(MINT)));
+    }
+
     let lines = vec![
-        Line::from(Span::styled("Enter text (UTF-8 supported), Enter to run, Esc to cancel:", Style::default().fg(MUTED))),
+        Line::from(Span::styled(
+            "←→/Home/End move  Bksp/Del edit  Ctrl+U clear  ↑ recall  Tab lang  Enter run  Esc hide",
+            Style::default().fg(MUTED),
+        )),
         Line::from(Span::raw("")),
-        Line::from(vec![
-            Span::styled(&app.input_buf, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-            Span::styled("█", Style::default().fg(MINT)),
-        ]),
+        Line::from(input_spans),
     ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_help_modal(f: &mut Frame) {
-    let popup = centered_rect(64, 13, f.area());
+fn render_help_modal(f: &mut Frame, app: &AppState) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match app.tab {
+        Tab::Overview => {
+            lines.push(Line::from("  ↑↓ / j/k / Click   Select voice preset"));
+            lines.push(Line::from("  Enter              Confirm active voice"));
+            if app.is_playing() {
+                lines.push(Line::from("  Space / S          Stop audio playback"));
+            }
+        }
+        Tab::History => {
+            lines.push(Line::from("  ↑↓ / j/k / Click   Select history item"));
+            lines.push(Line::from("  P                  Play selected WAV (stops previous)"));
+            lines.push(Line::from("  Space / S          Stop audio playback"));
+        }
+        Tab::Device => {
+            lines.push(Line::from("  ↑↓ / j/k / Click   Select sampling parameter"));
+            lines.push(Line::from("  ←→ / h/l / -+      Adjust parameter (or click [-]/[+])"));
+            lines.push(Line::from("  Enter / Space      Toggle Sample / Greedy mode"));
+            lines.push(Line::from("  X                  Reset sampling config to defaults"));
+        }
+    }
+    lines.push(Line::from("  I                  Open input modal (←→/Del/Home/End/Ctrl+U/↑)"));
+    lines.push(Line::from("  R                  Rescan --ref-dir for voice presets"));
+    lines.push(Line::from("  1 / 2 / 3 / Click  Switch tabs: Overview / History / Device"));
+    lines.push(Line::from("  ? / Esc            Toggle or close help overlay"));
+    lines.push(Line::from("  Q                  Quit"));
+
+    let height = ((lines.len() as u16) + 2).min(f.area().height);
+    let popup = centered_rect(70, height, f.area());
     f.render_widget(Clear, popup);
     let block = Block::default()
         .title(Span::styled(" KEYBINDINGS ", Style::default().fg(HEADER).add_modifier(Modifier::BOLD)))
@@ -1145,19 +1352,6 @@ fn render_help_modal(f: &mut Frame) {
         .style(Style::default().bg(PANEL_BG).fg(TEXT));
     let inner = block.inner(popup);
     f.render_widget(block, popup);
-    let lines = vec![
-        Line::from("  I          Open text synthesis input modal"),
-        Line::from("  Tab        Cycle language inside modal (auto / Chinese / English)"),
-        Line::from("  ↑↓ / j/k   Select voice / job / sampling parameter"),
-        Line::from("  ←→ / -+    Adjust selected sampling param (Device tab)"),
-        Line::from("  X          Reset sampling config to model defaults (Device tab)"),
-        Line::from("  Enter      Confirm voice / toggle mode / submit modal"),
-        Line::from("  R          Rescan --ref-dir for voice presets"),
-        Line::from("  P          Play selected WAV in History (aplay/ffplay)"),
-        Line::from("  1 / 2 / 3  Switch tabs: Overview / History / Device"),
-        Line::from("  ? / Esc    Toggle or close help overlay"),
-        Line::from("  Q          Quit"),
-    ];
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1186,7 +1380,7 @@ fn draw_ui(f: &mut Frame, app: &mut AppState) {
     if app.show_input {
         render_input_modal(f, app);
     } else if app.show_help {
-        render_help_modal(f);
+        render_help_modal(f, app);
     }
 }
 
@@ -1197,6 +1391,7 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
     }
 
     if app.show_input {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
         match code {
             KeyCode::Esc => {
                 app.show_input = false;
@@ -1204,8 +1399,44 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
             KeyCode::Tab => {
                 app.lang_idx = (app.lang_idx + 1) % LANGS.len();
             }
+            KeyCode::Left => {
+                app.input_cursor = app.input_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                app.input_cursor = (app.input_cursor + 1).min(app.input_char_len());
+            }
+            KeyCode::Home => {
+                app.input_cursor = 0;
+            }
+            KeyCode::End => {
+                app.input_cursor = app.input_char_len();
+            }
+            KeyCode::Up => {
+                if app.input_buf.is_empty() && !app.last_input.is_empty() {
+                    app.input_buf = app.last_input.clone();
+                    app.input_cursor = app.input_char_len();
+                }
+            }
             KeyCode::Backspace => {
-                app.input_buf.pop();
+                app.input_backspace();
+            }
+            KeyCode::Delete => {
+                app.input_delete();
+            }
+            KeyCode::Char('a') if ctrl => {
+                app.input_cursor = 0;
+            }
+            KeyCode::Char('e') if ctrl => {
+                app.input_cursor = app.input_char_len();
+            }
+            KeyCode::Char('u') if ctrl => {
+                app.input_clear_to_start();
+            }
+            KeyCode::Char('k') if ctrl => {
+                app.input_clear_to_end();
+            }
+            KeyCode::Char('w') if ctrl => {
+                app.input_delete_prev_word();
             }
             KeyCode::Enter => {
                 let text = app.input_buf.trim().to_string();
@@ -1254,18 +1485,20 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
                 });
                 let _ = cmd_tx.send(UiCmd::Synthesize {
                     job_id,
-                    text,
+                    text: text.clone(),
                     lang,
                     voice_name,
                     voice_clone,
                     sampling: app.sampling.clone(),
                     out_path,
                 });
+                app.last_input = text;
                 app.input_buf.clear();
+                app.input_cursor = 0;
                 app.show_input = false;
             }
-            KeyCode::Char(c) => {
-                app.input_buf.push(c);
+            KeyCode::Char(c) if !ctrl => {
+                app.input_insert_char(c);
             }
             _ => {}
         }
@@ -1311,20 +1544,25 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
         KeyCode::Char('x') | KeyCode::Char('X') if app.tab == Tab::Device => {
             app.reset_sampling();
         }
-        KeyCode::Enter | KeyCode::Char(' ') if app.tab == Tab::Device => {
-            if app.cfg_idx == 0 {
+        KeyCode::Enter if app.tab == Tab::Device && app.cfg_idx == 0 => {
+            app.adjust_sampling(0, 1);
+        }
+        KeyCode::Char(' ') => {
+            if app.tab == Tab::Device && app.cfg_idx == 0 {
                 app.adjust_sampling(0, 1);
+            } else if app.is_playing() {
+                app.stop_playback();
             }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            let _ = app.stop_playback();
         }
         KeyCode::Enter if app.tab == Tab::Overview => {
             app.status_line = format!("Active voice set to '{}'", app.selected_voice_name());
         }
         KeyCode::Char('p') | KeyCode::Char('P') if app.tab == Tab::History => {
-            if let Some(job) = app.history.get(app.history_idx) {
-                match play_wav_best_effort(&job.out_path) {
-                    Ok(msg) => app.status_line = msg,
-                    Err(e) => app.last_error = Some(format!("{e}")),
-                }
+            if let Some(path) = app.history.get(app.history_idx).map(|j| j.out_path.clone()) {
+                app.start_playback(&path);
             }
         }
         _ => {}
@@ -1517,6 +1755,7 @@ pub fn run_tui(cfg: TuiConfig) -> Result<()> {
 
     let res = (|| -> Result<()> {
         loop {
+            app.poll_playback();
             drain_events(&mut app, &evt_rx);
             if app.engine_ready
                 && app.active_job.is_none()
@@ -1531,7 +1770,7 @@ pub fn run_tui(cfg: TuiConfig) -> Result<()> {
 
             if event::poll(Duration::from_millis(80))? {
                 match event::read()? {
-                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                         handle_key(&mut app, k.code, k.modifiers, &cmd_tx);
                     }
                     Event::Mouse(m) => {
@@ -1547,6 +1786,7 @@ pub fn run_tui(cfg: TuiConfig) -> Result<()> {
         Ok(())
     })();
 
+    let _ = app.stop_playback();
     let _ = cmd_tx.send(UiCmd::Shutdown);
     restore_terminal();
     res
@@ -1741,6 +1981,75 @@ mod tests {
         assert!(app.sampling.do_sample);
         assert!((app.sampling.temperature - 0.90).abs() < 1e-5);
         assert_eq!(app.sampling.top_k, 50);
+    }
+
+    #[test]
+    fn input_modal_cursor_editing_utf8() {
+        let mut app = sample_app();
+        app.show_input = true;
+        let (tx, _rx) = mpsc::channel();
+        for c in "你好世界".chars() {
+            handle_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE, &tx);
+        }
+        assert_eq!(app.input_buf, "你好世界");
+        assert_eq!(app.input_cursor, 4);
+
+        // Move left 2 chars and insert comma.
+        handle_key(&mut app, KeyCode::Left, KeyModifiers::NONE, &tx);
+        handle_key(&mut app, KeyCode::Left, KeyModifiers::NONE, &tx);
+        handle_key(&mut app, KeyCode::Char('，'), KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "你好，世界");
+        assert_eq!(app.input_cursor, 3);
+
+        // Backspace removes comma; Delete removes '世'.
+        handle_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "你好世界");
+        assert_eq!(app.input_cursor, 2);
+        handle_key(&mut app, KeyCode::Delete, KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "你好界");
+
+        // Home inserts at beginning; End moves to end.
+        handle_key(&mut app, KeyCode::Home, KeyModifiers::NONE, &tx);
+        handle_key(&mut app, KeyCode::Char('A'), KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "A你好界");
+        handle_key(&mut app, KeyCode::End, KeyModifiers::NONE, &tx);
+        handle_key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "A你好界!");
+
+        // Esc hides modal while preserving draft.
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &tx);
+        assert!(!app.show_input);
+        assert_eq!(app.input_buf, "A你好界!");
+
+        // Ctrl+U clears buffer; Up recalls last_input.
+        app.show_input = true;
+        handle_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL, &tx);
+        assert!(app.input_buf.is_empty());
+        assert_eq!(app.input_cursor, 0);
+        app.last_input = "上次文本".to_string();
+        handle_key(&mut app, KeyCode::Up, KeyModifiers::NONE, &tx);
+        assert_eq!(app.input_buf, "上次文本");
+        assert_eq!(app.input_cursor, 4);
+    }
+
+    #[test]
+    fn help_modal_is_context_aware() {
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut app = sample_app();
+        app.show_help = true;
+
+        app.tab = Tab::Overview;
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let ov_txt = buffer_text(&term);
+        assert!(!ov_txt.contains("Play selected WAV"));
+        assert!(ov_txt.contains("Select voice preset"));
+
+        app.tab = Tab::History;
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let hi_txt = buffer_text(&term);
+        assert!(hi_txt.contains("Play selected WAV"));
+        assert!(hi_txt.contains("Stop audio playback"));
     }
 
     #[test]
