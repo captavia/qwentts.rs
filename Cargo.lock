@@ -1152,6 +1152,7 @@ dependencies = [
  "ratatui",
  "rustfft",
  "serde",
+ "time",
 ]
 
 [[package]]

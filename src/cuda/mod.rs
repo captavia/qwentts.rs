@@ -12,7 +12,8 @@ pub mod ops;
 const Q8_GEMV_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/q8_gemv.ptx"));
 const TRANSFORMER_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/transformer_ops.ptx"));
 const CODEC_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/codec_ops.ptx"));
-const GEMM_F16_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16.ptx"));
+const GEMM_F16_SM75_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16_sm75.ptx"));
+const GEMM_F16_SM80_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16_sm80.ptx"));
 
 pub struct Q8SoaMatrix {
     pub qs: CudaSlice<i8>,
@@ -149,13 +150,30 @@ impl CudaRuntime {
         let stream = ctx.new_stream()
             .context("failed to create non-blocking CUDA stream")?;
 
+        let (cc_major, cc_minor) = ctx
+            .compute_capability()
+            .context("failed to query CUDA compute capability")?;
+        if cc_major < 7 || (cc_major == 7 && cc_minor < 5) {
+            bail!(
+                "unsupported CUDA compute capability sm_{cc_major}{cc_minor} (requires >= sm_75)"
+            );
+        }
+        let force_sm75 = std::env::var("QWENTTS_FORCE_SM75")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let gemm_ptx = if cc_major >= 8 && !force_sm75 {
+            GEMM_F16_SM80_PTX
+        } else {
+            GEMM_F16_SM75_PTX
+        };
+
         let m_q8 = ctx.load_module(Ptx::from_src(Q8_GEMV_PTX))
             .context("failed to load q8_gemv.ptx")?;
         let m_tr = ctx.load_module(Ptx::from_src(TRANSFORMER_OPS_PTX))
             .context("failed to load transformer_ops.ptx")?;
         let m_co = ctx.load_module(Ptx::from_src(CODEC_OPS_PTX))
             .context("failed to load codec_ops.ptx")?;
-        let m_ge = ctx.load_module(Ptx::from_src(GEMM_F16_PTX))
+        let m_ge = ctx.load_module(Ptx::from_src(gemm_ptx))
             .context("failed to load gemm_f16.ptx")?;
 
         let kernels = CudaKernels {
@@ -326,6 +344,11 @@ impl CudaRuntime {
     /// Returns the active CUDA device name.
     pub fn device_name(&self) -> Result<String> {
         Ok(self.ctx.name()?)
+    }
+
+    /// Returns the active CUDA device compute capability `(major, minor)`.
+    pub fn compute_capability(&self) -> Result<(i32, i32)> {
+        Ok(self.ctx.compute_capability()?)
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>> {

@@ -5,13 +5,17 @@
 //! - `04 MEMORY`  -> `04 VOICE / REF` (interactive preset selector scanning `--ref-dir`)
 
 use crate::pipeline::{
-    EngineConfig, PerfStats, SynthesizeEvent, SynthesizeRequest, TtsEngine, VoiceCloneRef,
+    EngineConfig, PerfStats, SamplingParams, SynthesizeEvent, SynthesizeRequest, TtsEngine,
+    VoiceCloneRef,
 };
 use crate::ref_store::{load_voice_clone_ref, scan_ref_dir, VoicePreset, DEFAULT_REF_DIR};
 use crate::wav::write_wav_pcm16;
 use anyhow::Result;
 use clap::Args;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -25,9 +29,10 @@ use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use time::{OffsetDateTime, UtcOffset};
 
 const BG: Color = Color::Rgb(13, 17, 23);
 const PANEL_BG: Color = Color::Rgb(17, 22, 30);
@@ -102,6 +107,7 @@ enum UiCmd {
         lang: String,
         voice_name: String,
         voice_clone: Option<VoiceCloneRef>,
+        sampling: SamplingParams,
         out_path: PathBuf,
     },
     PollMem,
@@ -114,6 +120,7 @@ enum UiEvent {
         model_summary: String,
         free_bytes: usize,
         total_bytes: usize,
+        default_sampling: SamplingParams,
     },
     EngineError(String),
     MemUpdate {
@@ -125,8 +132,50 @@ enum UiEvent {
     JobFailed(String),
 }
 
+const CFG_ROW_COUNT: usize = 7;
+
+fn fallback_sampling() -> SamplingParams {
+    SamplingParams {
+        do_sample: true,
+        temperature: 0.9,
+        top_k: 50,
+        top_p: 1.0,
+        repetition_penalty: 1.05,
+        subtalker_do_sample: true,
+        subtalker_temperature: 0.9,
+        subtalker_top_k: 50,
+        subtalker_top_p: 1.0,
+        seed: 42,
+        max_new_tokens: 2048,
+    }
+}
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct HitAreas {
+    tab_overview: Rect,
+    tab_history: Rect,
+    tab_device: Rect,
+    voice_list: Rect,
+    history_list: Rect,
+    cfg_list: Rect,
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
 struct AppState {
     tab: Tab,
+    hit: HitAreas,
     ref_dir: PathBuf,
     out_dir: PathBuf,
     model_path: PathBuf,
@@ -143,9 +192,11 @@ struct AppState {
 
     voices: Vec<VoicePreset>,
     voice_idx: usize, // 0 = "(none / base)", 1.. = voices[idx-1]
+    voice_scroll: usize,
 
     history: Vec<JobRecord>,
     history_idx: usize,
+    history_scroll: usize,
     next_job_id: usize,
 
     active_job: Option<ActiveStage>,
@@ -155,6 +206,11 @@ struct AppState {
     lang_idx: usize,
     show_help: bool,
 
+    sampling: SamplingParams,
+    default_sampling: SamplingParams,
+    sampling_dirty: bool,
+    cfg_idx: usize,
+
     should_quit: bool,
 }
 
@@ -162,8 +218,10 @@ impl AppState {
     fn new(cfg: &TuiConfig) -> Self {
         let voices = scan_ref_dir(&cfg.ref_dir).unwrap_or_default();
         let voice_idx = if voices.is_empty() { 0 } else { 1 };
+        let default_sampling = fallback_sampling();
         Self {
             tab: Tab::Overview,
+            hit: HitAreas::default(),
             ref_dir: cfg.ref_dir.clone(),
             out_dir: cfg.out_dir.clone(),
             model_path: cfg.model.clone(),
@@ -178,16 +236,94 @@ impl AppState {
             host_rss_bytes: read_host_rss_bytes(),
             voices,
             voice_idx,
+            voice_scroll: 0,
             history: Vec::new(),
             history_idx: 0,
+            history_scroll: 0,
             next_job_id: 1,
             active_job: None,
             show_input: false,
             input_buf: String::new(),
             lang_idx: 0,
             show_help: false,
+            sampling: default_sampling.clone(),
+            default_sampling,
+            sampling_dirty: false,
+            cfg_idx: 0,
             should_quit: false,
         }
+    }
+
+    fn sampling_summary(&self) -> String {
+        if !self.sampling.do_sample {
+            "GREEDY".to_string()
+        } else {
+            format!(
+                "T={:.2} K={} P={:.2}",
+                self.sampling.temperature, self.sampling.top_k, self.sampling.top_p
+            )
+        }
+    }
+
+    fn move_cfg(&mut self, delta: isize) {
+        let next = (self.cfg_idx as isize + delta).rem_euclid(CFG_ROW_COUNT as isize);
+        self.cfg_idx = next as usize;
+    }
+
+    fn adjust_sampling(&mut self, idx: usize, dir: i32) {
+        let sign = if dir >= 0 { 1 } else { -1 };
+        match idx {
+            0 => {
+                self.sampling.do_sample = !self.sampling.do_sample;
+                self.sampling.subtalker_do_sample = self.sampling.do_sample;
+            }
+            1 => {
+                let next = round2(self.sampling.temperature + 0.05 * sign as f32).clamp(0.05, 2.00);
+                self.sampling.temperature = next;
+                self.sampling.subtalker_temperature = next;
+            }
+            2 => {
+                let next = (self.sampling.top_k as i32 + 5 * sign).clamp(1, 200) as usize;
+                self.sampling.top_k = next;
+                self.sampling.subtalker_top_k = next;
+            }
+            3 => {
+                let next = round2(self.sampling.top_p + 0.05 * sign as f32).clamp(0.10, 1.00);
+                self.sampling.top_p = next;
+                self.sampling.subtalker_top_p = next;
+            }
+            4 => {
+                let next = round2(self.sampling.repetition_penalty + 0.05 * sign as f32)
+                    .clamp(1.00, 2.00);
+                self.sampling.repetition_penalty = next;
+            }
+            5 => {
+                let next = (self.sampling.max_new_tokens as i32 + 64 * sign).clamp(64, 2048) as usize;
+                self.sampling.max_new_tokens = next;
+            }
+            6 => {
+                self.sampling.seed = if sign > 0 {
+                    self.sampling.seed.saturating_add(1)
+                } else {
+                    self.sampling.seed.saturating_sub(1)
+                };
+            }
+            _ => return,
+        }
+        self.sampling_dirty = true;
+        self.status_line = format!(
+            "Sampling: {} | RP={:.2} MaxF={} Seed={}",
+            self.sampling_summary(),
+            self.sampling.repetition_penalty,
+            self.sampling.max_new_tokens,
+            self.sampling.seed
+        );
+    }
+
+    fn reset_sampling(&mut self) {
+        self.sampling = self.default_sampling.clone();
+        self.sampling_dirty = false;
+        self.status_line = "Reset sampling config to model defaults".to_string();
     }
 
     fn selected_voice_name(&self) -> String {
@@ -265,15 +401,31 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn unix_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+fn local_offset() -> UtcOffset {
+    *LOCAL_OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
 }
 
+fn local_hms() -> String {
+    let dt = OffsetDateTime::now_utc().to_offset(local_offset());
+    format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second())
+}
+
+#[cfg(target_os = "windows")]
+fn play_wav_best_effort(path: &PathBuf) -> Result<String> {
+    let escaped = path.display().to_string().replace('\'', "''");
+    let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
+    match Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .spawn()
+    {
+        Ok(_) => Ok(format!("Playing via PowerShell: {}", path.display())),
+        Err(_) => Ok(format!("Failed to launch PowerShell player. File: {}", path.display())),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn play_wav_best_effort(path: &PathBuf) -> Result<String> {
     for (bin, args) in [("aplay", vec!["-q"]), ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"])] {
         let ok = Command::new(bin)
@@ -314,6 +466,7 @@ fn spawn_engine_worker(
             model_summary: engine.model_info_summary(),
             free_bytes,
             total_bytes,
+            default_sampling: engine.default_sampling(),
         });
 
         while let Ok(cmd) = cmd_rx.recv() {
@@ -333,9 +486,9 @@ fn spawn_engine_worker(
                     lang,
                     voice_name,
                     voice_clone,
+                    sampling,
                     out_path,
                 } => {
-                    let sampling = engine.default_sampling();
                     let req = SynthesizeRequest {
                         text: text.clone(),
                         lang: lang.clone(),
@@ -356,7 +509,7 @@ fn spawn_engine_worker(
                             } else {
                                 let _ = evt_tx.send(UiEvent::JobDone(JobRecord {
                                     id: job_id,
-                                    timestamp: unix_hms(),
+                                    timestamp: local_hms(),
                                     voice: voice_name,
                                     lang,
                                     text,
@@ -393,7 +546,7 @@ fn panel_block<'a>(title: &'a str, focused: bool) -> Block<'a> {
         .style(Style::default().bg(PANEL_BG).fg(TEXT))
 }
 
-fn render_top_bar(f: &mut Frame, area: Rect, app: &AppState) {
+fn render_top_bar(f: &mut Frame, area: Rect, app: &mut AppState) {
     let tab_span = |label: &str, active: bool| {
         if active {
             Span::styled(
@@ -414,6 +567,13 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &AppState) {
     } else {
         Span::styled("● READY ", Style::default().fg(MINT))
     };
+
+    // Record exact hitboxes matching the rendered spans:
+    // " QWENTTS-RS " (12) + "│ " (2) => x0 = area.x + 14
+    let x0 = area.x.saturating_add(14);
+    app.hit.tab_overview = Rect::new(x0, area.y, 12, 1); // " 1 Overview "
+    app.hit.tab_history = Rect::new(x0.saturating_add(13), area.y, 11, 1); // " 2 History "
+    app.hit.tab_device = Rect::new(x0.saturating_add(25), area.y, 10, 1); // " 3 Device "
 
     let line = Line::from(vec![
         Span::styled(
@@ -449,7 +609,7 @@ fn render_bottom_bar(f: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_panel_01_inference(f: &mut Frame, area: Rect, app: &AppState) {
-    let block = panel_block("01 INFERENCE", app.active_job.is_some());
+    let block = panel_block("INFERENCE", app.active_job.is_some());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -530,7 +690,7 @@ fn render_panel_01_inference(f: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_panel_02_memory(f: &mut Frame, area: Rect, app: &AppState) {
-    let block = panel_block("02 MEMORY", false);
+    let block = panel_block("MEMORY", false);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -567,74 +727,60 @@ fn render_panel_02_memory(f: &mut Frame, area: Rect, app: &AppState) {
         Span::styled("FREE ", Style::default().fg(MUTED)),
         Span::styled(format_mib(app.vram_free_bytes), Style::default().fg(MINT)),
         Span::styled("   HOST RSS ", Style::default().fg(MUTED)),
-        Span::styled(format_mib(app.host_rss_bytes), Style::default().fg(TEXT)),
+        Span::styled(
+            if app.host_rss_bytes > 0 {
+                format_mib(app.host_rss_bytes)
+            } else {
+                "N/A".to_string()
+            },
+            Style::default().fg(TEXT),
+        ),
     ]);
     f.render_widget(Paragraph::new(detail), chunks[2]);
 }
 
 fn render_panel_03_speed_jobs(f: &mut Frame, area: Rect, app: &AppState) {
-    let block = panel_block("03 SPEED x / LAST JOBS", false);
+    let block = panel_block("LAST JOBS", false);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(inner);
-
-    // Simple vertical bar chart (in mint-cyan) using Unicode block glyphs.
-    let bar_h = cols[0].height.saturating_sub(1) as usize;
-    let max_bars = (cols[0].width as usize / 2).max(1).min(12);
-    let recent: Vec<&JobRecord> = app.history.iter().rev().take(max_bars).collect::<Vec<_>>().into_iter().rev().collect();
-    let max_speed = recent
-        .iter()
-        .map(|j| if j.stats.rtf > 0.0 { 1.0 / j.stats.rtf } else { 0.0 })
-        .fold(2.0f64, f64::max);
-
-    let mut chart_lines = Vec::new();
-    for row in (0..bar_h).rev() {
-        let thr = ((row + 1) as f64 / bar_h.max(1) as f64) * max_speed;
-        let mut spans = Vec::new();
-        for job in &recent {
-            let sp = if job.stats.rtf > 0.0 { 1.0 / job.stats.rtf } else { 0.0 };
-            if sp >= thr {
-                spans.push(Span::styled("█ ", Style::default().fg(MINT)));
-            } else {
-                spans.push(Span::styled("· ", Style::default().fg(Color::Rgb(40, 50, 65))));
-            }
-        }
-        if spans.is_empty() {
-            spans.push(Span::styled("(no runs)", Style::default().fg(MUTED)));
-        }
-        chart_lines.push(Line::from(spans));
+    if app.history.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled("(no runs yet)", Style::default().fg(MUTED)))),
+            inner,
+        );
+        return;
     }
-    chart_lines.push(Line::from(Span::styled(
-        format!("max {max_speed:.2}x"),
-        Style::default().fg(MUTED),
-    )));
-    f.render_widget(Paragraph::new(chart_lines), cols[0]);
 
-    // Recent jobs list.
+    let text_w = inner.width.saturating_sub(38) as usize;
     let mut job_lines = vec![Line::from(Span::styled(
-        "TIME      VOICE       DUR    RTF",
+        "TIME      VOICE       DUR    RTF    TEXT",
         Style::default().fg(MUTED),
     ))];
-    for job in app.history.iter().rev().take(cols[1].height.saturating_sub(1) as usize) {
+    for job in app.history.iter().rev().take(inner.height.saturating_sub(1) as usize) {
         job_lines.push(Line::from(vec![
             Span::styled(format!("{}  ", job.timestamp), Style::default().fg(MUTED)),
             Span::styled(format!("{:<10}  ", truncate_chars(&job.voice, 10)), Style::default().fg(TEXT)),
             Span::styled(format!("{:>4.1}s  ", job.stats.audio_sec), Style::default().fg(TEXT)),
-            Span::styled(format!("{:.3}", job.stats.rtf), Style::default().fg(MINT)),
+            Span::styled(format!("{:.3}  ", job.stats.rtf), Style::default().fg(MINT)),
+            Span::styled(truncate_chars(&job.text, text_w.max(4)), Style::default().fg(MUTED)),
         ]));
     }
-    f.render_widget(Paragraph::new(job_lines), cols[1]);
+    f.render_widget(Paragraph::new(job_lines), inner);
 }
 
-fn render_panel_04_voice_ref(f: &mut Frame, area: Rect, app: &AppState) {
-    let title = format!("04 VOICE / REF ({})", app.voices.len());
-    let block = panel_block(&title, app.tab == Tab::Overview);
+fn render_panel_04_voice_ref(f: &mut Frame, area: Rect, app: &mut AppState) {
+    let block = panel_block("VOICE", app.tab == Tab::Overview);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    app.hit.voice_list = inner;
+
+    let visible_rows = (inner.height as usize).max(1);
+    if app.voice_idx < app.voice_scroll {
+        app.voice_scroll = app.voice_idx;
+    } else if app.voice_idx >= app.voice_scroll + visible_rows {
+        app.voice_scroll = app.voice_idx + 1 - visible_rows;
+    }
 
     let mut items = Vec::with_capacity(app.voices.len() + 1);
     let base_sel = app.voice_idx == 0;
@@ -667,12 +813,12 @@ fn render_panel_04_voice_ref(f: &mut Frame, area: Rect, app: &AppState) {
         ])));
     }
 
-    let list = List::new(items);
+    let list = List::new(items.into_iter().skip(app.voice_scroll).collect::<Vec<_>>());
     f.render_widget(list, inner);
 }
 
 fn render_panel_05_stages(f: &mut Frame, area: Rect, app: &AppState) {
-    let block = panel_block("05 LAST SUCCESS / STAGES", false);
+    let block = panel_block("LAST SUCCESS / STAGES", false);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -723,7 +869,7 @@ fn render_panel_05_stages(f: &mut Frame, area: Rect, app: &AppState) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_overview(f: &mut Frame, area: Rect, app: &AppState) {
+fn render_overview(f: &mut Frame, area: Rect, app: &mut AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -749,10 +895,11 @@ fn render_overview(f: &mut Frame, area: Rect, app: &AppState) {
     render_panel_05_stages(f, rows[2], app);
 }
 
-fn render_history(f: &mut Frame, area: Rect, app: &AppState) {
+fn render_history(f: &mut Frame, area: Rect, app: &mut AppState) {
     let block = panel_block("HISTORY (P: play selected, ↑↓: select)", true);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    app.hit.history_list = inner;
 
     if app.history.is_empty() {
         f.render_widget(
@@ -762,10 +909,18 @@ fn render_history(f: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
+    let visible_items = ((inner.height as usize) / 2).max(1);
+    if app.history_idx < app.history_scroll {
+        app.history_scroll = app.history_idx;
+    } else if app.history_idx >= app.history_scroll + visible_items {
+        app.history_scroll = app.history_idx + 1 - visible_items;
+    }
+
     let items: Vec<ListItem> = app
         .history
         .iter()
         .enumerate()
+        .skip(app.history_scroll)
         .map(|(i, j)| {
             let sel = i == app.history_idx;
             ListItem::new(vec![
@@ -789,29 +944,146 @@ fn render_history(f: &mut Frame, area: Rect, app: &AppState) {
     f.render_widget(List::new(items), inner);
 }
 
-fn render_device(f: &mut Frame, area: Rect, app: &AppState) {
-    let block = panel_block("DEVICE & MODEL CONFIG", true);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+fn render_device(f: &mut Frame, area: Rect, app: &mut AppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(10), Constraint::Min(10)])
+        .split(area);
+
+    let info_block = panel_block("DEVICE & MODEL", false);
+    let info_inner = info_block.inner(rows[0]);
+    f.render_widget(info_block, rows[0]);
 
     let used = app.vram_total_bytes.saturating_sub(app.vram_free_bytes);
-    let lines = vec![
+    let info_lines = vec![
         Line::from(vec![Span::styled("GPU Device : ", Style::default().fg(MUTED)), Span::styled(&app.device_name, Style::default().fg(MINT))]),
         Line::from(vec![Span::styled("VRAM       : ", Style::default().fg(MUTED)), Span::styled(format!("{} used / {} total ({} free)", format_mib(used), format_mib(app.vram_total_bytes), format_mib(app.vram_free_bytes)), Style::default().fg(MAGENTA))]),
-        Line::from(vec![Span::styled("Host RSS   : ", Style::default().fg(MUTED)), Span::styled(format_mib(app.host_rss_bytes), Style::default().fg(TEXT))]),
+        Line::from(vec![
+            Span::styled("Host RSS   : ", Style::default().fg(MUTED)),
+            Span::styled(
+                if app.host_rss_bytes > 0 {
+                    format_mib(app.host_rss_bytes)
+                } else {
+                    "N/A".to_string()
+                },
+                Style::default().fg(TEXT),
+            ),
+        ]),
         Line::from(vec![Span::styled("Models     : ", Style::default().fg(MUTED)), Span::styled(&app.model_summary, Style::default().fg(TEXT))]),
         Line::from(vec![Span::styled("Talker GGUF: ", Style::default().fg(MUTED)), Span::styled(app.model_path.display().to_string(), Style::default().fg(TEXT))]),
         Line::from(vec![Span::styled("Codec GGUF : ", Style::default().fg(MUTED)), Span::styled(app.codec_path.display().to_string(), Style::default().fg(TEXT))]),
         Line::from(vec![Span::styled("Ref Dir    : ", Style::default().fg(MUTED)), Span::styled(app.ref_dir.display().to_string(), Style::default().fg(TEXT))]),
         Line::from(vec![Span::styled("Out Dir    : ", Style::default().fg(MUTED)), Span::styled(app.out_dir.display().to_string(), Style::default().fg(TEXT))]),
-        Line::from(Span::raw("")),
-        Line::from(Span::styled("Add new reference voice via CLI (WAV only):", Style::default().fg(HEADER))),
-        Line::from(Span::styled(
+    ];
+    f.render_widget(Paragraph::new(info_lines).wrap(Wrap { trim: false }), info_inner);
+
+    let cfg_block = panel_block(
+        "SAMPLING CONFIG (↑↓/Click select, ←→/-+ adjust, X reset)",
+        true,
+    );
+    let cfg_inner = cfg_block.inner(rows[1]);
+    f.render_widget(cfg_block, rows[1]);
+    app.hit.cfg_list = cfg_inner;
+
+    let s = &app.sampling;
+    let greedy_hint = if !s.do_sample {
+        "  (unused in Greedy)"
+    } else {
+        ""
+    };
+    let rows_data: [(&str, String, &str, bool); CFG_ROW_COUNT] = [
+        (
+            "Mode",
+            if s.do_sample {
+                "Sample".to_string()
+            } else {
+                "Greedy".to_string()
+            },
+            "  (Enter/Click toggles)",
+            false,
+        ),
+        (
+            "Temperature",
+            format!("{:.2}", s.temperature),
+            greedy_hint,
+            !s.do_sample,
+        ),
+        (
+            "Top-K",
+            format!("{}", s.top_k),
+            greedy_hint,
+            !s.do_sample,
+        ),
+        (
+            "Top-P",
+            format!("{:.2}", s.top_p),
+            greedy_hint,
+            !s.do_sample,
+        ),
+        (
+            "Repetition Penalty",
+            format!("{:.2}", s.repetition_penalty),
+            "  (1.00 - 2.00)",
+            false,
+        ),
+        (
+            "Max Frames",
+            format!("{} (~{:.0}s)", s.max_new_tokens, s.max_new_tokens as f64 / 12.5),
+            "  (12.5 Hz)",
+            false,
+        ),
+        (
+            "Seed",
+            format!("{}", s.seed),
+            "  (RNG seed)",
+            false,
+        ),
+    ];
+
+    let mut cfg_lines = Vec::with_capacity(CFG_ROW_COUNT + 3);
+    for (i, (label, val, hint, dimmed)) in rows_data.iter().enumerate() {
+        let sel = i == app.cfg_idx;
+        let val_color = if *dimmed {
+            MUTED
+        } else if sel {
+            MINT
+        } else {
+            TEXT
+        };
+        let btn_color = if sel { HEADER } else { MUTED };
+        // Fixed column layout so mouse hitboxes match:
+        // [0..2] "▸ " / "  " | [2..22] label | [22] " " | [23..26] "[-]" | [26..42] value | [42..45] "[+]"
+        cfg_lines.push(Line::from(vec![
+            Span::styled(if sel { "▸ " } else { "  " }, Style::default().fg(MINT)),
+            Span::styled(
+                format!("{label:<20} "),
+                Style::default()
+                    .fg(if sel { TEXT } else { MUTED })
+                    .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled("[-]", Style::default().fg(btn_color)),
+            Span::styled(
+                format!(" {val:^14} "),
+                Style::default()
+                    .fg(val_color)
+                    .add_modifier(if sel && !*dimmed { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled("[+]", Style::default().fg(btn_color)),
+            Span::styled(*hint, Style::default().fg(MUTED)),
+        ]));
+    }
+    if cfg_inner.height >= (CFG_ROW_COUNT as u16) + 3 {
+        cfg_lines.push(Line::from(Span::raw("")));
+        cfg_lines.push(Line::from(Span::styled(
+            "Add new reference voice via CLI (WAV only):",
+            Style::default().fg(HEADER),
+        )));
+        cfg_lines.push(Line::from(Span::styled(
             "  qwentts-rs add-ref -m <talker.gguf> -c <codec.gguf> -n <name> -a <ref.wav> -t \"transcript\"",
             Style::default().fg(MUTED),
-        )),
-    ];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        )));
+    }
+    f.render_widget(Paragraph::new(cfg_lines), cfg_inner);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
@@ -837,9 +1109,10 @@ fn render_input_modal(f: &mut Frame, app: &AppState) {
     let popup = centered_rect(76, 8, f.area());
     f.render_widget(Clear, popup);
     let title = format!(
-        " SYNTHESIZE  |  Voice: {}  |  Lang: {} (Tab cycles) ",
+        " SYNTHESIZE  |  Voice: {}  |  Lang: {} (Tab)  |  {} ",
         app.selected_voice_name(),
-        LANGS[app.lang_idx]
+        LANGS[app.lang_idx],
+        app.sampling_summary()
     );
     let block = Block::default()
         .title(Span::styled(title, Style::default().fg(MINT).add_modifier(Modifier::BOLD)))
@@ -875,8 +1148,10 @@ fn render_help_modal(f: &mut Frame) {
     let lines = vec![
         Line::from("  I          Open text synthesis input modal"),
         Line::from("  Tab        Cycle language inside modal (auto / Chinese / English)"),
-        Line::from("  ↑↓ / j/k   Select voice (Overview) or job (History)"),
-        Line::from("  Enter      Confirm voice selection (Overview) or submit modal"),
+        Line::from("  ↑↓ / j/k   Select voice / job / sampling parameter"),
+        Line::from("  ←→ / -+    Adjust selected sampling param (Device tab)"),
+        Line::from("  X          Reset sampling config to model defaults (Device tab)"),
+        Line::from("  Enter      Confirm voice / toggle mode / submit modal"),
         Line::from("  R          Rescan --ref-dir for voice presets"),
         Line::from("  P          Play selected WAV in History (aplay/ffplay)"),
         Line::from("  1 / 2 / 3  Switch tabs: Overview / History / Device"),
@@ -886,7 +1161,8 @@ fn render_help_modal(f: &mut Frame) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_ui(f: &mut Frame, app: &AppState) {
+fn draw_ui(f: &mut Frame, app: &mut AppState) {
+    app.hit = HitAreas::default();
     let bg_fill = Block::default().style(Style::default().bg(BG));
     f.render_widget(bg_fill, f.area());
 
@@ -964,7 +1240,7 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
                 let job_id = app.next_job_id;
                 app.next_job_id += 1;
                 let lang = LANGS[app.lang_idx].to_string();
-                let out_path = app.out_dir.join(format!("tts_{job_id:04}_{}.wav", unix_hms().replace(':', "")));
+                let out_path = app.out_dir.join(format!("tts_{job_id:04}_{}.wav", local_hms().replace(':', "")));
                 app.last_error = None;
                 app.status_line = format!("Queued job #{job_id} ({voice_name})");
                 app.active_job = Some(ActiveStage {
@@ -982,6 +1258,7 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
                     lang,
                     voice_name,
                     voice_clone,
+                    sampling: app.sampling.clone(),
                     out_path,
                 });
                 app.input_buf.clear();
@@ -1016,13 +1293,29 @@ fn handle_key(app: &mut AppState, code: KeyCode, mods: KeyModifiers, cmd_tx: &mp
         KeyCode::Up | KeyCode::Char('k') => match app.tab {
             Tab::Overview => app.move_voice(-1),
             Tab::History => app.move_history(-1),
-            Tab::Device => {}
+            Tab::Device => app.move_cfg(-1),
         },
         KeyCode::Down | KeyCode::Char('j') => match app.tab {
             Tab::Overview => app.move_voice(1),
             Tab::History => app.move_history(1),
-            Tab::Device => {}
+            Tab::Device => app.move_cfg(1),
         },
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') if app.tab == Tab::Device => {
+            app.adjust_sampling(app.cfg_idx, -1);
+        }
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=')
+            if app.tab == Tab::Device =>
+        {
+            app.adjust_sampling(app.cfg_idx, 1);
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') if app.tab == Tab::Device => {
+            app.reset_sampling();
+        }
+        KeyCode::Enter | KeyCode::Char(' ') if app.tab == Tab::Device => {
+            if app.cfg_idx == 0 {
+                app.adjust_sampling(0, 1);
+            }
+        }
         KeyCode::Enter if app.tab == Tab::Overview => {
             app.status_line = format!("Active voice set to '{}'", app.selected_voice_name());
         }
@@ -1046,11 +1339,16 @@ fn drain_events(app: &mut AppState, evt_rx: &mpsc::Receiver<UiEvent>) {
                 model_summary,
                 free_bytes,
                 total_bytes,
+                default_sampling,
             } => {
                 app.device_name = device_name;
                 app.model_summary = model_summary;
                 app.vram_free_bytes = free_bytes;
                 app.vram_total_bytes = total_bytes;
+                app.default_sampling = default_sampling.clone();
+                if !app.sampling_dirty {
+                    app.sampling = default_sampling;
+                }
                 app.engine_ready = true;
                 app.status_line = "Engine ready. Press [I] to synthesize.".to_string();
             }
@@ -1114,12 +1412,88 @@ fn drain_events(app: &mut AppState, evt_rx: &mpsc::Receiver<UiEvent>) {
     }
 }
 
+fn handle_mouse(app: &mut AppState, me: MouseEvent) {
+    if app.show_input {
+        return;
+    }
+    if app.show_help {
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            app.show_help = false;
+        }
+        return;
+    }
+
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if rect_contains(app.hit.tab_overview, me.column, me.row) {
+                app.tab = Tab::Overview;
+            } else if rect_contains(app.hit.tab_history, me.column, me.row) {
+                app.tab = Tab::History;
+            } else if rect_contains(app.hit.tab_device, me.column, me.row) {
+                app.tab = Tab::Device;
+            } else if app.tab == Tab::Overview
+                && rect_contains(app.hit.voice_list, me.column, me.row)
+            {
+                let idx = app.voice_scroll + (me.row - app.hit.voice_list.y) as usize;
+                if idx <= app.voices.len() {
+                    app.voice_idx = idx;
+                    app.status_line = format!("Active voice set to '{}'", app.selected_voice_name());
+                }
+            } else if app.tab == Tab::History
+                && rect_contains(app.hit.history_list, me.column, me.row)
+            {
+                let idx = app.history_scroll + ((me.row - app.hit.history_list.y) as usize) / 2;
+                if idx < app.history.len() {
+                    app.history_idx = idx;
+                }
+            } else if app.tab == Tab::Device && rect_contains(app.hit.cfg_list, me.column, me.row) {
+                let idx = (me.row - app.hit.cfg_list.y) as usize;
+                if idx < CFG_ROW_COUNT {
+                    app.cfg_idx = idx;
+                    let rel_x = me.column - app.hit.cfg_list.x;
+                    if (23..26).contains(&rel_x) {
+                        app.adjust_sampling(idx, -1);
+                    } else if (42..45).contains(&rel_x) {
+                        app.adjust_sampling(idx, 1);
+                    } else if idx == 0 && (26..42).contains(&rel_x) {
+                        app.adjust_sampling(0, 1);
+                    }
+                }
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if app.tab == Tab::Overview && rect_contains(app.hit.voice_list, me.column, me.row) {
+                app.move_voice(-1);
+            } else if app.tab == Tab::History
+                && rect_contains(app.hit.history_list, me.column, me.row)
+            {
+                app.move_history(-1);
+            } else if app.tab == Tab::Device && rect_contains(app.hit.cfg_list, me.column, me.row) {
+                app.move_cfg(-1);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if app.tab == Tab::Overview && rect_contains(app.hit.voice_list, me.column, me.row) {
+                app.move_voice(1);
+            } else if app.tab == Tab::History
+                && rect_contains(app.hit.history_list, me.column, me.row)
+            {
+                app.move_history(1);
+            } else if app.tab == Tab::Device && rect_contains(app.hit.cfg_list, me.column, me.row) {
+                app.move_cfg(1);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
 }
 
 pub fn run_tui(cfg: TuiConfig) -> Result<()> {
+    let _ = local_offset();
     let _ = std::fs::create_dir_all(&cfg.out_dir);
 
     let prev_hook = std::panic::take_hook();
@@ -1130,7 +1504,7 @@ pub fn run_tui(cfg: TuiConfig) -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -1153,13 +1527,17 @@ pub fn run_tui(cfg: TuiConfig) -> Result<()> {
                 last_mem_poll = Instant::now();
             }
 
-            terminal.draw(|f| draw_ui(f, &app))?;
+            terminal.draw(|f| draw_ui(f, &mut app))?;
 
             if event::poll(Duration::from_millis(80))? {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
                         handle_key(&mut app, k.code, k.modifiers, &cmd_tx);
                     }
+                    Event::Mouse(m) => {
+                        handle_mouse(&mut app, m);
+                    }
+                    _ => {}
                 }
             }
             if app.should_quit {
@@ -1249,14 +1627,14 @@ mod tests {
     fn render_overview_has_swapped_panels() {
         let backend = TestBackend::new(120, 36);
         let mut term = Terminal::new(backend).unwrap();
-        let app = sample_app();
-        term.draw(|f| draw_ui(f, &app)).unwrap();
+        let mut app = sample_app();
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
         let txt = buffer_text(&term);
-        assert!(txt.contains("01 INFERENCE"));
-        assert!(txt.contains("02 MEMORY"));
-        assert!(txt.contains("03 SPEED x / LAST JOBS"));
-        assert!(txt.contains("04 VOICE / REF"));
-        assert!(txt.contains("05 LAST SUCCESS / STAGES"));
+        assert!(txt.contains("INFERENCE"));
+        assert!(txt.contains("MEMORY"));
+        assert!(txt.contains("LAST JOBS"));
+        assert!(txt.contains("VOICE"));
+        assert!(txt.contains("LAST SUCCESS / STAGES"));
         assert!(txt.contains("vertin1"));
     }
 
@@ -1267,17 +1645,112 @@ mod tests {
         let mut app = sample_app();
 
         app.tab = Tab::History;
-        term.draw(|f| draw_ui(f, &app)).unwrap();
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
         assert!(buffer_text(&term).contains("tts_0001.wav"));
 
         app.tab = Tab::Device;
-        term.draw(|f| draw_ui(f, &app)).unwrap();
-        assert!(buffer_text(&term).contains("DEVICE & MODEL CONFIG"));
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let dev_txt = buffer_text(&term);
+        assert!(dev_txt.contains("DEVICE & MODEL"));
+        assert!(dev_txt.contains("SAMPLING CONFIG"));
 
         app.tab = Tab::Overview;
         app.show_input = true;
         app.input_buf = "你好世界".to_string();
-        term.draw(|f| draw_ui(f, &app)).unwrap();
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
         assert!(buffer_text(&term).contains("你好世界"));
+    }
+
+    #[test]
+    fn mouse_click_switches_tabs_and_selects_items() {
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut app = sample_app();
+        let mut job2 = app.history[0].clone();
+        job2.id = 2;
+        job2.out_path = PathBuf::from("./out/tts_0002.wav");
+        app.history.push(job2);
+
+        let click = |col, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let hit = app.hit;
+        handle_mouse(&mut app, click(hit.tab_history.x + 1, hit.tab_history.y));
+        assert_eq!(app.tab, Tab::History);
+
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let hit = app.hit;
+        handle_mouse(&mut app, click(hit.history_list.x + 1, hit.history_list.y + 2));
+        assert_eq!(app.history_idx, 1);
+        handle_mouse(&mut app, click(hit.history_list.x + 1, hit.history_list.y));
+        assert_eq!(app.history_idx, 0);
+
+        handle_mouse(&mut app, click(hit.tab_device.x + 1, hit.tab_device.y));
+        assert_eq!(app.tab, Tab::Device);
+
+        handle_mouse(&mut app, click(hit.tab_overview.x + 1, hit.tab_overview.y));
+        assert_eq!(app.tab, Tab::Overview);
+
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let hit = app.hit;
+        handle_mouse(&mut app, click(hit.voice_list.x + 1, hit.voice_list.y));
+        assert_eq!(app.voice_idx, 0);
+        handle_mouse(&mut app, click(hit.voice_list.x + 1, hit.voice_list.y + 1));
+        assert_eq!(app.voice_idx, 1);
+    }
+
+    #[test]
+    fn device_sampling_config_keyboard_and_mouse() {
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut app = sample_app();
+        app.tab = Tab::Device;
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let cfg_area = app.hit.cfg_list;
+
+        let click = |col, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Click [+] on Temperature row (row 1, col 42..45).
+        handle_mouse(&mut app, click(cfg_area.x + 43, cfg_area.y + 1));
+        assert!((app.sampling.temperature - 0.95).abs() < 1e-5);
+        assert!((app.sampling.subtalker_temperature - 0.95).abs() < 1e-5);
+
+        // Click [-] on Top-K row (row 2, col 23..26).
+        handle_mouse(&mut app, click(cfg_area.x + 24, cfg_area.y + 2));
+        assert_eq!(app.sampling.top_k, 45);
+        assert_eq!(app.sampling.subtalker_top_k, 45);
+
+        // Click Mode value (row 0, col 26..42) to toggle Sample -> Greedy.
+        handle_mouse(&mut app, click(cfg_area.x + 30, cfg_area.y));
+        assert!(!app.sampling.do_sample);
+        assert!(!app.sampling.subtalker_do_sample);
+
+        // Press X to reset back to defaults.
+        let (tx, _rx) = mpsc::channel();
+        handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE, &tx);
+        assert!(app.sampling.do_sample);
+        assert!((app.sampling.temperature - 0.90).abs() < 1e-5);
+        assert_eq!(app.sampling.top_k, 50);
+    }
+
+    #[test]
+    fn local_hms_formats_valid_time() {
+        let s = local_hms();
+        let parts: Vec<&str> = s.split(':').collect();
+        assert_eq!(parts.len(), 3, "unexpected timestamp format: {s}");
+        let h: u8 = parts[0].parse().unwrap();
+        let m: u8 = parts[1].parse().unwrap();
+        let sec: u8 = parts[2].parse().unwrap();
+        assert!(h <= 23 && m <= 59 && sec <= 59, "out-of-range time: {s}");
     }
 }
