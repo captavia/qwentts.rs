@@ -166,22 +166,6 @@ qwentts-rs tui \
   --out-dir ./out
 ```
 
-Keybindings (mouse click and scroll are also supported):
-
-| Key | Action |
-| :--- | :--- |
-| `1` / `2` / `3` / Click | Switch tabs: `Overview` / `History` / `Device` |
-| `I` | Open text input modal (UTF-8 cursor editing, `←`/`→`/`Home`/`End`/`Del`/`Ctrl+U`/`Ctrl+W`/`Ctrl+K`, `↑` recall last prompt) |
-| `↑` `↓` / `j` `k` / Click | Select voice (`Overview`), history entry (`History`), or sampling parameter (`Device`) |
-| `Enter` | Confirm active voice (`Overview`) or toggle Sample / Greedy (`Device`) |
-| `←` `→` / `h` `l` / `-` `+` | Adjust sampling parameter on `Device` tab (or click `[-]` / `[+]`) |
-| `X` | Reset sampling config to model defaults (`Device` tab) |
-| `P` | Play selected WAV in `History` tab (single-instance; kills previous playback) |
-| `Space` / `S` | Stop active audio playback |
-| `R` | Rescan `--ref-dir` for voice presets |
-| `?` / `Esc` | Toggle or close help overlay |
-| `Q` | Quit |
-
 ## Building from Source
 
 ### Prerequisites
@@ -204,34 +188,6 @@ cargo test --release
 | `CUDA_PATH` / `CUDA_HOME` | CUDA Toolkit root directory used to locate `nvcc` |
 | `CUDA_ARCH` | Override target arch for base kernels (default: `compute_75`) |
 | `CUDA_ARCH_SM80` | Override target arch for `cp.async` WMMA GEMM PTX (default: `compute_80`) |
-
-## Project Structure
-
-```text
-qwen-tts-rs/
-├── build.rs                 # Cross-platform nvcc discovery & dual-PTX compilation
-├── kernels/
-│   ├── common.cuh           # Shared CUDA helpers
-│   ├── q8_gemv.cu           # Q8_0 SoA dp4a GEMV & fused norm/QKV/SwiGLU kernels
-│   ├── gemm_f16.cu          # Pure-PTX WMMA FP16->F32 GEMM (sm_75 + sm_80+)
-│   ├── transformer_ops.cu   # RMSNorm, RoPE, FlashDecoding GQA, sampling
-│   └── codec_ops.cu         # Causal Conv1d/TransConv1d, SnakeBeta, ConvNeXt ops
-└── src/
-    ├── cuda/                # CUDA driver wrapper, PTX loader, op launchers
-    ├── model/               # talker, code_predictor, codec_decoder, codec_encoder, speaker_encoder
-    ├── pipeline.rs          # TtsEngine (full & incremental streaming synthesis)
-    ├── cli.rs               # `synth` and `add-ref` subcommands
-    ├── server.rs            # OpenAI-compatible HTTP/1.1 streaming server (`serve`)
-    ├── tui.rs               # Ratatui interactive terminal UI (`tui`)
-    ├── ref_store.rs         # Voice preset directory scanning & I/O
-    ├── wav.rs               # Strict WAV reader, PCM16/WAV encoder, .spk/.rvq I/O
-    ├── audio.rs             # Sinc resampler & log-mel spectrogram extractor
-    ├── gguf.rs              # Memory-mapped GGUF reader
-    ├── bpe.rs               # Byte-pair encoding tokenizer
-    ├── prompt.rs            # Qwen3-TTS prompt builder
-    ├── sampling.rs          # Top-k / top-p / repetition penalty sampling
-    └── philox.rs            # Deterministic Philox RNG
-```
 
 ## License
 
