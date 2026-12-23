@@ -481,20 +481,15 @@ impl CodecDecoder {
         res
     }
 
-    /// Decode generated codes with optional ICL reference priming and persistent state snapshot cache.
-    pub fn decode_with_icl_ref(
+    /// Prime (or reset) the persistent streaming decoder state for a new utterance.
+    /// Reuses cached state snapshot when `ref_codes` matches the previous reference tail.
+    pub fn begin_stream(
         &mut self,
         rt: &mut CudaRuntime,
         ref_codes: Option<(&[i32], usize)>,
-        gen_codes_kt: &[i32],
-        t_gen: usize,
-    ) -> Result<Vec<f32>> {
-        if t_gen == 0 {
-            return Ok(Vec::new());
-        }
-
+    ) -> Result<()> {
         let mut active_state = self.stream_state.take().expect("stream_state present");
-        let res = (|| -> Result<Vec<f32>> {
+        let res = (|| -> Result<()> {
             if let Some((rc, ref_t)) = ref_codes {
                 let seed = ref_t.min(self.left_ctx_frames());
                 if seed > 0 {
@@ -542,7 +537,58 @@ impl CodecDecoder {
             } else {
                 active_state.reset(rt)?;
             }
+            Ok(())
+        })();
+        self.stream_state = Some(active_state);
+        res
+    }
 
+    /// Incrementally decode newly generated frames `[T, 16]` using the persistent stream state.
+    pub fn decode_stream_frames(
+        &mut self,
+        rt: &mut CudaRuntime,
+        frames: &[[i32; 16]],
+    ) -> Result<Vec<f32>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = self.stream_state.take().expect("stream_state present");
+        let res = (|| -> Result<Vec<f32>> {
+            let mut out = Vec::with_capacity(frames.len() * TOKENIZER_HOP_LENGTH);
+            for chunk in frames.chunks(STREAM_CHUNK_FRAMES) {
+                let t_len = chunk.len();
+                let mut sub = vec![0i32; self.num_quantizers * t_len];
+                for k in 0..self.num_quantizers {
+                    let row = &mut sub[k * t_len..(k + 1) * t_len];
+                    for (ti, frame) in chunk.iter().enumerate() {
+                        row[ti] = frame[k];
+                    }
+                }
+                let pcm = self.decode_step_stream(rt, &mut state, &sub, t_len, true)?;
+                out.extend_from_slice(&pcm);
+            }
+            Ok(out)
+        })();
+        self.stream_state = Some(state);
+        res
+    }
+
+    /// Decode generated codes with optional ICL reference priming and persistent state snapshot cache.
+    pub fn decode_with_icl_ref(
+        &mut self,
+        rt: &mut CudaRuntime,
+        ref_codes: Option<(&[i32], usize)>,
+        gen_codes_kt: &[i32],
+        t_gen: usize,
+    ) -> Result<Vec<f32>> {
+        if t_gen == 0 {
+            return Ok(Vec::new());
+        }
+
+        self.begin_stream(rt, ref_codes)?;
+
+        let mut active_state = self.stream_state.take().expect("stream_state present");
+        let res = (|| -> Result<Vec<f32>> {
             let mut out = Vec::with_capacity(t_gen * TOKENIZER_HOP_LENGTH);
             let mut t0 = 0usize;
             while t0 < t_gen {

@@ -144,6 +144,66 @@ pub fn write_rvq_file(path: impl AsRef<Path>, codes: &[i32], code_bits: usize) -
     Ok(())
 }
 
+/// Build a standard 44-byte mono 16-bit PCM RIFF/WAVE header.
+pub fn wav_pcm16_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let byte_rate: u32 = sample_rate * (channels as u32) * ((bits_per_sample / 8) as u32);
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let riff_size: u32 = if data_bytes == u32::MAX {
+        u32::MAX
+    } else {
+        36u32.saturating_add(data_bytes)
+    };
+
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    hdr
+}
+
+/// Build a 44-byte mono 16-bit PCM RIFF/WAVE header for unspecified-length streaming.
+pub fn wav_pcm16_streaming_header(sample_rate: u32) -> [u8; 44] {
+    wav_pcm16_header(sample_rate, u32::MAX)
+}
+
+/// Clamp f32 samples to [-1.0, 1.0] and append little-endian signed 16-bit PCM bytes.
+pub fn append_pcm16_le_bytes(out: &mut Vec<u8>, samples: &[f32]) {
+    out.reserve(samples.len() * 2);
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+/// Convert f32 samples to little-endian signed 16-bit PCM bytes.
+pub fn pcm16_le_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    append_pcm16_le_bytes(&mut out, samples);
+    out
+}
+
+/// Encode mono f32 samples as a complete in-memory 16-bit PCM WAV file.
+pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes: u32 = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(&wav_pcm16_header(sample_rate, data_bytes));
+    append_pcm16_le_bytes(&mut out, samples);
+    out
+}
+
 /// Write 16-bit signed PCM mono WAV file.
 pub fn write_wav_pcm16(path: impl AsRef<Path>, samples: &[f32], sample_rate: u32) -> Result<()> {
     let path = path.as_ref();
@@ -156,26 +216,8 @@ pub fn write_wav_pcm16(path: impl AsRef<Path>, samples: &[f32], sample_rate: u32
         .with_context(|| format!("failed to create WAV file {}", path.display()))?;
     let mut w = BufWriter::new(file);
 
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let byte_rate: u32 = sample_rate * (channels as u32) * ((bits_per_sample / 8) as u32);
-    let block_align: u16 = channels * (bits_per_sample / 8);
     let data_bytes: u32 = (samples.len() * 2) as u32;
-    let riff_size: u32 = 36 + data_bytes;
-
-    w.write_all(b"RIFF")?;
-    w.write_all(&riff_size.to_le_bytes())?;
-    w.write_all(b"WAVE")?;
-    w.write_all(b"fmt ")?;
-    w.write_all(&16u32.to_le_bytes())?;
-    w.write_all(&1u16.to_le_bytes())?; // PCM
-    w.write_all(&channels.to_le_bytes())?;
-    w.write_all(&sample_rate.to_le_bytes())?;
-    w.write_all(&byte_rate.to_le_bytes())?;
-    w.write_all(&block_align.to_le_bytes())?;
-    w.write_all(&bits_per_sample.to_le_bytes())?;
-    w.write_all(b"data")?;
-    w.write_all(&data_bytes.to_le_bytes())?;
+    w.write_all(&wav_pcm16_header(sample_rate, data_bytes))?;
 
     for &s in samples {
         let clamped = s.clamp(-1.0, 1.0);
@@ -283,5 +325,39 @@ mod tests {
             err2
         );
         let _ = std::fs::remove_file(&fake_wav);
+    }
+
+    #[test]
+    fn wav_header_and_in_memory_roundtrip() {
+        let samples = vec![-1.5f32, -0.5, 0.0, 0.5, 1.5];
+        let wav = encode_wav_pcm16(&samples, 24_000);
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]), 36 + 10);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 10);
+
+        let stream_hdr = wav_pcm16_streaming_header(24_000);
+        assert_eq!(stream_hdr.len(), 44);
+        assert_eq!(&stream_hdr[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes([stream_hdr[4], stream_hdr[5], stream_hdr[6], stream_hdr[7]]),
+            u32::MAX
+        );
+        assert_eq!(
+            u32::from_le_bytes([stream_hdr[40], stream_hdr[41], stream_hdr[42], stream_hdr[43]]),
+            u32::MAX
+        );
+
+        let mut reader = WavReader::new(std::io::Cursor::new(&wav)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, 24_000);
+        assert_eq!(spec.bits_per_sample, 16);
+        assert_eq!(spec.sample_format, SampleFormat::Int);
+        let decoded: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(decoded, vec![-32767, -16384, 0, 16384, 32767]);
+        assert_eq!(&wav[44..], &pcm16_le_bytes(&samples)[..]);
     }
 }

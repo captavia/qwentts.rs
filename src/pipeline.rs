@@ -455,4 +455,178 @@ impl TtsEngine {
             stats,
         })
     }
+
+    /// Synthesize speech incrementally, invoking `on_chunk` with decoded 24 kHz mono f32 PCM
+    /// every `chunk_frames` (clamped to `1..=64`). Returning `Ok(false)` cancels generation early.
+    pub fn synthesize_stream<F>(
+        &mut self,
+        req: &SynthesizeRequest,
+        chunk_frames: usize,
+        mut on_chunk: F,
+    ) -> Result<PerfStats>
+    where
+        F: FnMut(&[f32]) -> Result<bool>,
+    {
+        let t_total = Instant::now();
+        let mut stats = PerfStats::default();
+        let chunk_frames = chunk_frames.clamp(1, 64);
+
+        let ref_spk_emb = req.voice_clone.as_ref().map(|v| v.ref_spk_emb.as_slice());
+        let ref_codes = req
+            .voice_clone
+            .as_ref()
+            .and_then(|v| v.ref_codes.as_ref().map(|(c, t)| (c.as_slice(), *t)));
+        let ref_text = req
+            .voice_clone
+            .as_ref()
+            .and_then(|v| v.ref_text.as_deref())
+            .unwrap_or("");
+
+        if let Some(spk) = ref_spk_emb {
+            if spk.len() != self.talker.hidden_size {
+                bail!(
+                    "ref_spk_emb dim {} != talker hidden {}",
+                    spk.len(),
+                    self.talker.hidden_size
+                );
+            }
+        }
+
+        let t_build = Instant::now();
+        let prompt = build_prompt(
+            &mut self.rt,
+            &self.talker_gf,
+            &self.talker,
+            &self.code_predictor.codec_embds,
+            &self.tok,
+            &req.text,
+            &req.lang,
+            req.instruct.as_deref().unwrap_or(""),
+            req.speaker.as_deref().unwrap_or(""),
+            ref_spk_emb,
+            ref_text,
+            ref_codes,
+        )?;
+        stats.prompt_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let t_prefill = Instant::now();
+        let mut logits = self
+            .talker
+            .prefill(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
+        stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let sp = &req.sampling;
+        let talker_temp = if sp.do_sample { sp.temperature } else { 0.0 };
+        let subtk_temp = if sp.subtalker_do_sample {
+            sp.subtalker_temperature
+        } else {
+            0.0
+        };
+        let vocab = self.talker.vocab_size;
+        let hidden = self.talker.hidden_size;
+        let eos_id = self.talker.codec_specials.eos_id;
+        let num_groups = self.talker.num_code_groups;
+
+        let mut pending_frames: Vec<[i32; 16]> = Vec::with_capacity(chunk_frames);
+        let mut history: Vec<i32> = Vec::with_capacity(sp.max_new_tokens);
+        let mut subseq_counter: u64 = 0;
+        let mut codec_primed = false;
+        let mut cancelled = false;
+        let mut total_samples = 0usize;
+
+        for step in 0..sp.max_new_tokens {
+            apply_suppress(&mut logits, vocab - 1024, vocab, eos_id);
+            let (c0, _u0) = sample_top_k_p(
+                &mut logits,
+                talker_temp,
+                sp.top_k,
+                sp.top_p,
+                sp.repetition_penalty,
+                &history,
+                sp.seed,
+                subseq_counter,
+            );
+            let subseq_base = subseq_counter;
+            subseq_counter += 1;
+
+            if c0 == eos_id {
+                break;
+            }
+
+            let t_cp = Instant::now();
+            let codes = self.code_predictor.predict_frame(
+                &mut self.rt,
+                &self.talker.hidden_bridge,
+                &self.talker.codec_embd,
+                c0,
+                subtk_temp,
+                sp.subtalker_top_k,
+                sp.subtalker_top_p,
+                sp.seed,
+                subseq_base,
+            )?;
+            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
+            subseq_counter += (num_groups - 1) as u64;
+
+            pending_frames.push(codes);
+            history.push(c0);
+            stats.n_frames += 1;
+
+            if pending_frames.len() >= chunk_frames {
+                let t_codec = Instant::now();
+                if !codec_primed {
+                    self.codec_decoder.begin_stream(&mut self.rt, ref_codes)?;
+                    codec_primed = true;
+                }
+                let pcm = self
+                    .codec_decoder
+                    .decode_stream_frames(&mut self.rt, &pending_frames)?;
+                stats.codec_decode_ms += t_codec.elapsed().as_secs_f64() * 1000.0;
+                total_samples += pcm.len();
+                pending_frames.clear();
+                if !on_chunk(&pcm)? {
+                    cancelled = true;
+                    break;
+                }
+            }
+
+            if step + 1 < sp.max_new_tokens {
+                let overlay = if step < prompt.t_trailing {
+                    &prompt.trailing_text_hidden[step * hidden..(step + 1) * hidden]
+                } else {
+                    &prompt.tts_pad_embed
+                };
+                let t_tk = Instant::now();
+                logits = self.talker.decode_step(
+                    &mut self.rt,
+                    &codes,
+                    &self.code_predictor.codec_embds,
+                    overlay,
+                )?;
+                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        if !cancelled && !pending_frames.is_empty() {
+            let t_codec = Instant::now();
+            if !codec_primed {
+                self.codec_decoder.begin_stream(&mut self.rt, ref_codes)?;
+            }
+            let pcm = self
+                .codec_decoder
+                .decode_stream_frames(&mut self.rt, &pending_frames)?;
+            stats.codec_decode_ms += t_codec.elapsed().as_secs_f64() * 1000.0;
+            total_samples += pcm.len();
+            let _ = on_chunk(&pcm)?;
+        }
+
+        stats.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        stats.audio_sec = (total_samples as f64) / (TOKENIZER_SAMPLE_RATE as f64);
+        stats.rtf = if stats.audio_sec > 0.0 {
+            (stats.total_ms / 1000.0) / stats.audio_sec
+        } else {
+            0.0
+        };
+        Ok(stats)
+    }
 }

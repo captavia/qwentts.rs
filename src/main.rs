@@ -20,7 +20,7 @@ enum Commands {
     Synth(SynthArgs),
     /// Extract .spk/.rvq/.txt voice preset from a reference WAV file
     AddRef(AddRefArgs),
-    /// Run OpenAI-compatible HTTP TTS server (reserved for Stage 2)
+    /// Run OpenAI-compatible HTTP TTS server
     Serve(ServerConfig),
     /// Run interactive terminal UI
     Tui(TuiConfig),
