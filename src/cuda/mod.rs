@@ -10,11 +10,110 @@ use std::sync::Arc;
 
 pub mod ops;
 
-const Q8_GEMV_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/q8_gemv.ptx"));
-const TRANSFORMER_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/transformer_ops.ptx"));
-const CODEC_OPS_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/codec_ops.ptx"));
-const GEMM_F16_SM75_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16_sm75.ptx"));
-const GEMM_F16_SM80_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm_f16_sm80.ptx"));
+const PTX_BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ptx_bundle.bin"));
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= data.len() {
+            bail!("truncated varint in embedded PTX bundle");
+        }
+        let b = data[*pos];
+        *pos += 1;
+        if shift >= 63 {
+            bail!("varint overflow in embedded PTX bundle");
+        }
+        val |= ((b & 0x7F) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+fn unpack_ptx_bundle(data: &[u8]) -> Result<[String; 5]> {
+    const HEADER_LEN: usize = 4 + 4 + 5 * 4;
+    const MIN_MATCH: usize = 5;
+    if data.len() < HEADER_LEN || &data[..4] != b"QPTX" {
+        bail!("invalid embedded PTX bundle header");
+    }
+    let total_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let mut lens = [0usize; 5];
+    let mut sum_lens = 0usize;
+    for (i, len) in lens.iter_mut().enumerate() {
+        let off = 8 + i * 4;
+        *len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        sum_lens = sum_lens
+            .checked_add(*len)
+            .context("PTX bundle length overflow")?;
+    }
+    if sum_lens != total_len {
+        bail!("corrupt embedded PTX bundle section lengths");
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    let mut pos = HEADER_LEN;
+    while out.len() < total_len {
+        if pos >= data.len() {
+            bail!("truncated token in embedded PTX bundle");
+        }
+        let token = data[pos];
+        pos += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            lit_len = lit_len
+                .checked_add(read_varint(data, &mut pos)?)
+                .context("PTX literal length overflow")?;
+        }
+        if pos + lit_len > data.len() || out.len() + lit_len > total_len {
+            bail!("corrupt literal run in embedded PTX bundle");
+        }
+        out.extend_from_slice(&data[pos..pos + lit_len]);
+        pos += lit_len;
+        if out.len() == total_len {
+            break;
+        }
+        let offset = read_varint(data, &mut pos)?;
+        if offset == 0 || offset > out.len() {
+            bail!("corrupt match offset in embedded PTX bundle");
+        }
+        let mut match_len = (token & 0x0F) as usize + MIN_MATCH;
+        if (token & 0x0F) == 15 {
+            match_len = match_len
+                .checked_add(read_varint(data, &mut pos)?)
+                .context("PTX match length overflow")?;
+        }
+        if out.len() + match_len > total_len {
+            bail!("corrupt match length in embedded PTX bundle");
+        }
+        let start = out.len() - offset;
+        if offset >= match_len {
+            out.extend_from_within(start..start + match_len);
+        } else {
+            for _ in 0..match_len {
+                let b = out[out.len() - offset];
+                out.push(b);
+            }
+        }
+    }
+    if pos != data.len() {
+        bail!("trailing bytes in embedded PTX bundle");
+    }
+
+    let mut cursor = 0usize;
+    let mut parts = Vec::with_capacity(5);
+    for len in lens {
+        let end = cursor + len;
+        let s = String::from_utf8(out[cursor..end].to_vec())
+            .context("embedded PTX module is not valid UTF-8")?;
+        parts.push(s);
+        cursor = end;
+    }
+    parts
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("unexpected PTX bundle part count"))
+}
 
 pub struct Q8SoaMatrix {
     pub qs: CudaSlice<i8>,
@@ -254,10 +353,11 @@ impl CudaRuntime {
         let force_sm75 = std::env::var("QWENTTS_FORCE_SM75")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let [ptx_q8, ptx_tr, ptx_co, ptx_ge_sm75, ptx_ge_sm80] = unpack_ptx_bundle(PTX_BUNDLE)?;
         let gemm_ptx = if cc_major >= 8 && !force_sm75 {
-            GEMM_F16_SM80_PTX
+            ptx_ge_sm80
         } else {
-            GEMM_F16_SM75_PTX
+            ptx_ge_sm75
         };
 
         let sm_count = ctx
@@ -281,11 +381,11 @@ impl CudaRuntime {
             .unwrap_or(0)
             .max(0) as usize;
 
-        let m_q8 = ctx.load_module(Ptx::from_src(Q8_GEMV_PTX))
+        let m_q8 = ctx.load_module(Ptx::from_src(ptx_q8))
             .context("failed to load q8_gemv.ptx")?;
-        let m_tr = ctx.load_module(Ptx::from_src(TRANSFORMER_OPS_PTX))
+        let m_tr = ctx.load_module(Ptx::from_src(ptx_tr))
             .context("failed to load transformer_ops.ptx")?;
-        let m_co = ctx.load_module(Ptx::from_src(CODEC_OPS_PTX))
+        let m_co = ctx.load_module(Ptx::from_src(ptx_co))
             .context("failed to load codec_ops.ptx")?;
         let m_ge = ctx.load_module(Ptx::from_src(gemm_ptx))
             .context("failed to load gemm_f16.ptx")?;
@@ -890,5 +990,20 @@ pub(crate) fn reset_l2_persisting_window_raw(ctx: &CudaContext, stream: &CudaStr
             cuda_sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
             0,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_ptx_bundle_unpacks_all_modules() {
+        let [q8, tr, co, sm75, sm80] = unpack_ptx_bundle(PTX_BUNDLE).unwrap();
+        assert!(q8.contains(".entry gemv_q8_0_soa_n1"));
+        assert!(tr.contains(".entry sample_talker_c0_f32"));
+        assert!(co.contains(".entry conv1d_oc1_k7_hist_clamp_f32"));
+        assert!(sm75.contains(".entry gemm_q8_f16_f32_128x128_tn"));
+        assert!(sm80.contains(".entry conv1d_causal_implicit_f16_f32_128x128"));
     }
 }
