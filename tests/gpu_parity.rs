@@ -8,6 +8,22 @@ use std::time::Instant;
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
+fn try_cuda_runtime() -> Option<CudaRuntime> {
+    let require_gpu = std::env::var("QWENTTS_REQUIRE_GPU")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    match CudaRuntime::new(0) {
+        Ok(rt) => Some(rt),
+        Err(e) if require_gpu => {
+            panic!("CUDA device 0 required (QWENTTS_REQUIRE_GPU=1): {e:#}");
+        }
+        Err(e) => {
+            eprintln!("[skip] CUDA runtime unavailable ({e}); skipping GPU test");
+            None
+        }
+    }
+}
+
 fn quantize_q8_32_cpu(src: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; src.len()];
     for (chunk, dst) in src.chunks_exact(32).zip(out.chunks_exact_mut(32)) {
@@ -84,7 +100,9 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn gpu_w8a16_gemm_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(mut rt) = try_cuda_runtime() else {
+        return;
+    };
     for (m, n, k, with_bias) in [
         (256, 16, 1024, false),   // 128x32 exact
         (250, 23, 512, true),     // 128x32 tail M, N + bias
@@ -149,7 +167,9 @@ fn gpu_w8a16_gemm_parity() {
 #[test]
 fn gpu_implicit_conv1d_and_oc1_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(rt) = try_cuda_runtime() else {
+        return;
+    };
 
     // 1. Implicit-im2col causal Conv1d across k=3,7, dilations=1,3,9, with/without hist.
     for (ic, oc, t, k, dil, hist_len) in [
@@ -312,7 +332,9 @@ fn gpu_implicit_conv1d_and_oc1_parity() {
 #[test]
 fn gpu_padded_transconv1d_stateful_multitile_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(mut rt) = try_cuda_runtime() else {
+        return;
+    };
     // Force multi-tile (> 3,000,000 elements) AND single-tile odd t_in.
     for (ic, oc, t_in, stride) in [
         (64, 32, 129, 8),      // single-tile, t_ext = 130 (non-multiple of 8)
@@ -389,7 +411,9 @@ fn gpu_padded_transconv1d_stateful_multitile_parity() {
 #[test]
 fn gpu_gemv_norms_rope_transpose_and_rvq_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(mut rt) = try_cuda_runtime() else {
+        return;
+    };
     rt.ensure_q8_1_scratch(2, 4096).unwrap();
 
     // 1. rms_norm_f32 (single-pass float4) & rms_norm_quantize_q8_1_with_f32_out
@@ -624,7 +648,9 @@ fn gpu_gemv_norms_rope_transpose_and_rvq_parity() {
 #[test]
 fn gpu_philox_and_talker_c0_sampler_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(rt) = try_cuda_runtime() else {
+        return;
+    };
 
     // 1. fill_philox_uniforms_16 bit-exact vs src/philox.rs
     let seed = 0xDEAD_BEEF_1234_5678u64;
@@ -681,7 +707,9 @@ fn gpu_philox_and_talker_c0_sampler_parity() {
 #[test]
 fn gpu_kv_realloc_and_padded_wmma_attention_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(rt) = try_cuda_runtime() else {
+        return;
+    };
 
     // 1. Padded WMMA prefill attention (non-multiple-of-32 T_ctx = 53 and 97) vs FlashAttention kernel
     let (nq, nkv, hd, max_seq) = (16usize, 8usize, 128usize, 256usize);
@@ -736,7 +764,9 @@ fn gpu_kv_realloc_and_padded_wmma_attention_parity() {
 #[test]
 fn bench_orin_vram_and_kernel_speedups() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+    let Some(mut rt) = try_cuda_runtime() else {
+        return;
+    };
     let (free_b, total_b) = rt.mem_info().unwrap();
     let dev_name = rt.device_name().unwrap();
     let (cc_maj, cc_min) = rt.compute_capability().unwrap();

@@ -163,6 +163,9 @@ pub struct CudaRuntime {
 
 impl CudaRuntime {
     pub fn new(device_id: usize) -> Result<Self> {
+        if !unsafe { cudarc::driver::sys::is_culib_present() } {
+            bail!("CUDA driver library (libcuda.so / nvcuda.dll) not found");
+        }
         let ctx = CudaContext::new(device_id)
             .with_context(|| format!("failed to initialize CUDA device {device_id}"))?;
         // Single-stream sequential execution: disable per-slice event tracking

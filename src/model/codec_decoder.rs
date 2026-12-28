@@ -1352,9 +1352,27 @@ mod tests {
         }
     }
 
+    fn try_cuda_runtime() -> Option<CudaRuntime> {
+        let require_gpu = std::env::var("QWENTTS_REQUIRE_GPU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        match CudaRuntime::new(0) {
+            Ok(rt) => Some(rt),
+            Err(e) if require_gpu => {
+                panic!("CUDA device 0 required (QWENTTS_REQUIRE_GPU=1): {e:#}");
+            }
+            Err(e) => {
+                eprintln!("[skip] CUDA runtime unavailable ({e}); skipping GPU test");
+                None
+            }
+        }
+    }
+
     #[test]
     fn gpu_codec_decoder_tail_prime_and_chunk_parity() {
-        let mut rt = CudaRuntime::new(0).expect("CUDA device 0 required");
+        let Some(mut rt) = try_cuda_runtime() else {
+            return;
+        };
         let mut dec = make_synthetic_codec_decoder(&rt);
 
         let ref_t = 36usize;
