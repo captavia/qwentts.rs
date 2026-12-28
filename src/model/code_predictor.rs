@@ -43,6 +43,7 @@ pub struct CodePredictorModel {
 
     // Contiguous L2-pinned weight arena (for desktop GPUs with large L2 caches).
     pub l2_arena: Option<CudaSlice<u8>>,
+    l2_arena_base: u64,
     pub l2_pinned_bytes: usize,
     pub l2_persisted_bytes: usize,
     l2_cleanup_ctx: Option<(Arc<CudaContext>, Arc<CudaStream>)>,
@@ -251,6 +252,7 @@ impl CodePredictorModel {
             lm_heads,
             layers,
             l2_arena,
+            l2_arena_base: arena_base,
             l2_pinned_bytes: total_pinned_bytes,
             l2_persisted_bytes,
             l2_cleanup_ctx,
@@ -607,6 +609,9 @@ impl CodePredictorModel {
                 .max(self.hidden_size)
                 .max(self.mtp_proj_w.as_ref().map(|w| w.ncols).unwrap_or(0));
             rt.ensure_q8_1_scratch(2, max_dim)?;
+            if self.l2_pinned_bytes > 0 && self.l2_arena_base != 0 {
+                rt.configure_l2_persisting_window(self.l2_arena_base, self.l2_pinned_bytes);
+            }
             rt.stream
                 .begin_capture(cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let res = (|| -> Result<()> {
@@ -638,6 +643,13 @@ impl CodePredictorModel {
                 .end_capture(cuda_sys::CUgraphInstantiate_flags(0))?;
             res?;
             if let Some(ref g) = graph {
+                if self.l2_pinned_bytes > 0 && self.l2_arena_base != 0 {
+                    let p = rt.apply_l2_persisting_to_graph(g, self.l2_arena_base, self.l2_pinned_bytes);
+                    self.l2_persisted_bytes = p;
+                    if p > 0 && self.l2_cleanup_ctx.is_none() {
+                        self.l2_cleanup_ctx = Some((Arc::clone(&rt.ctx), Arc::clone(&rt.stream)));
+                    }
+                }
                 g.upload()?;
             }
             self.cp_graph = graph;
@@ -695,6 +707,9 @@ impl CodePredictorModel {
                 .max(self.hidden_size)
                 .max(self.mtp_proj_w.as_ref().map(|w| w.ncols).unwrap_or(0));
             rt.ensure_q8_1_scratch(2, max_dim)?;
+            if self.l2_pinned_bytes > 0 && self.l2_arena_base != 0 {
+                rt.configure_l2_persisting_window(self.l2_arena_base, self.l2_pinned_bytes);
+            }
             rt.stream
                 .begin_capture(cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let res = self.record_predict_frame(rt, hidden_bridge, talker_codec_embd);
@@ -703,6 +718,13 @@ impl CodePredictorModel {
                 .end_capture(cuda_sys::CUgraphInstantiate_flags(0))?;
             res?;
             if let Some(ref g) = graph {
+                if self.l2_pinned_bytes > 0 && self.l2_arena_base != 0 {
+                    let p = rt.apply_l2_persisting_to_graph(g, self.l2_arena_base, self.l2_pinned_bytes);
+                    self.l2_persisted_bytes = p;
+                    if p > 0 && self.l2_cleanup_ctx.is_none() {
+                        self.l2_cleanup_ctx = Some((Arc::clone(&rt.ctx), Arc::clone(&rt.stream)));
+                    }
+                }
                 g.upload()?;
             }
             self.cp_predict_graph = graph;

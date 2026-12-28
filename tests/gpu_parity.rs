@@ -1288,6 +1288,8 @@ fn gpu_adaptive_gemv_and_l2_persist_parity() {
         .end_capture(cuda_sys::CUgraphInstantiate_flags(0))
         .unwrap()
         .expect("graph captured");
+    let graph_persisted = rt.apply_l2_persisting_to_graph(&graph, arena_base, arena_len);
+    assert_eq!(graph_persisted, persisted, "graph L2 persisting mismatch");
     graph.upload().unwrap();
     graph.launch().unwrap();
 

@@ -1,8 +1,8 @@
 use crate::gguf::{GgmlType, GgufFile};
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{
-    sys as cuda_sys, CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
-    PushKernelArg,
+    sys as cuda_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr,
+    LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use half::f16;
@@ -562,6 +562,74 @@ impl CudaRuntime {
     /// Best-effort reset of the stream's L2 persisting access policy window and context limit.
     pub fn reset_l2_persisting_window(&self) {
         reset_l2_persisting_window_raw(&self.ctx, &self.stream);
+    }
+
+    /// Configure L2 persisting policy both on the active stream and explicitly on every
+    /// kernel node of a captured `CudaGraph` so replays always enforce `CU_ACCESS_PROPERTY_PERSISTING`.
+    pub fn apply_l2_persisting_to_graph(
+        &self,
+        graph: &CudaGraph,
+        base_ptr: cuda_sys::CUdeviceptr,
+        num_bytes: usize,
+    ) -> usize {
+        let persist_bytes = self.configure_l2_persisting_window(base_ptr, num_bytes);
+        if persist_bytes == 0 {
+            return 0;
+        }
+        let window_bytes = num_bytes.min(self.max_access_policy_window_bytes);
+        let hit_ratio = (persist_bytes as f32 / window_bytes as f32).clamp(0.01, 1.0);
+        let kattr = cuda_sys::CUkernelNodeAttrValue {
+            accessPolicyWindow: cuda_sys::CUaccessPolicyWindow {
+                base_ptr: base_ptr as *mut ::core::ffi::c_void,
+                num_bytes: window_bytes,
+                hitRatio: hit_ratio,
+                hitProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING,
+                missProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
+            },
+        };
+        unsafe {
+            let mut num_nodes: usize = 0;
+            if cuda_sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut num_nodes)
+                == cuda_sys::CUresult::CUDA_SUCCESS
+                && num_nodes > 0
+            {
+                let mut nodes = vec![std::ptr::null_mut(); num_nodes];
+                if cuda_sys::cuGraphGetNodes(graph.cu_graph(), nodes.as_mut_ptr(), &mut num_nodes)
+                    == cuda_sys::CUresult::CUDA_SUCCESS
+                {
+                    let mut stamped = 0usize;
+                    for &node in &nodes[..num_nodes] {
+                        let mut ntype = cuda_sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                        if cuda_sys::cuGraphNodeGetType(node, &mut ntype)
+                            == cuda_sys::CUresult::CUDA_SUCCESS
+                            && ntype == cuda_sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL
+                        {
+                            if cuda_sys::cuGraphKernelNodeSetAttribute(
+                                node,
+                                cuda_sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                &kattr,
+                            ) == cuda_sys::CUresult::CUDA_SUCCESS
+                            {
+                                stamped += 1;
+                            }
+                        }
+                    }
+                    if stamped > 0 {
+                        let mut info = cuda_sys::CUgraphExecUpdateResultInfo {
+                            result: cuda_sys::CUgraphExecUpdateResult::CU_GRAPH_EXEC_UPDATE_SUCCESS,
+                            errorNode: std::ptr::null_mut(),
+                            errorFromNode: std::ptr::null_mut(),
+                        };
+                        let _ = cuda_sys::cuGraphExecUpdate_v2(
+                            graph.cu_graph_exec(),
+                            graph.cu_graph(),
+                            &mut info,
+                        );
+                    }
+                }
+            }
+        }
+        persist_bytes
     }
 
     pub fn ensure_codec_col_f16(&mut self, elems: usize) -> Result<()> {

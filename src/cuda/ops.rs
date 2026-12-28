@@ -362,7 +362,7 @@ pub fn gemv_q8_soa_from_q8_1(
     let mi = m as i32;
     let ki = k as i32;
     let (cfg, func) = if t_rows == 1 {
-        let use_fine_r1 = m < rt.sm_count * 96;
+        let use_fine_r1 = m < rt.sm_count * 48;
         let (warps_per_block, rows_per_block, f) = if use_fine_r1 {
             (
                 4u32,
@@ -438,7 +438,7 @@ fn launch_gemv_n1_add(
     let k = w.ncols;
     let mi = m as i32;
     let ki = k as i32;
-    let use_fine_r1 = m < rt.sm_count * 96;
+    let use_fine_r1 = m < rt.sm_count * 48;
     let (warps_per_block, rows_per_block, func) = if use_fine_r1 {
         (
             4u32,
@@ -574,7 +574,7 @@ pub fn gemv_q8_soa_qkv_n1_from_q8_1(
     let kk = wq.ncols;
     let m_tot = mq + mk + mv;
     let l2 = wq.l2_cached && wk.l2_cached && wv.l2_cached;
-    let use_fine_r1 = m_tot < rt.sm_count * 96;
+    let use_fine_r1 = m_tot < rt.sm_count * 48;
     let (warps_per_block, rows_per_block, func) = if use_fine_r1 {
         (
             4u32,
@@ -708,7 +708,7 @@ pub fn gemv_q8_soa_glu_q8_soa_n1_to_b(
     let mi = m as i32;
     let ki = k as i32;
     let l2 = wg.l2_cached && wu.l2_cached;
-    let use_fine_glu = (m / 32) < rt.sm_count * 6 && rt.glu_f32_scratch.len() >= m;
+    let use_fine_glu = (m / 32) < rt.sm_count && rt.glu_f32_scratch.len() >= m;
     let wg_qs = wg.qs_ptr(&rt.stream);
     let wg_ds = wg.ds_ptr(&rt.stream);
     let wu_qs = wu.qs_ptr(&rt.stream);
@@ -798,7 +798,7 @@ pub fn gemv_q8_soa_glu_q8_soa_n2_to_b(
     let mi = m as i32;
     let ki = k as i32;
     let l2 = wg.l2_cached && wu.l2_cached;
-    let use_fine_glu = (m / 32) < rt.sm_count * 6 && rt.glu_f32_scratch.len() >= 2 * m;
+    let use_fine_glu = (m / 32) < rt.sm_count && rt.glu_f32_scratch.len() >= 2 * m;
     let wg_qs = wg.qs_ptr(&rt.stream);
     let wg_ds = wg.ds_ptr(&rt.stream);
     let wu_qs = wu.qs_ptr(&rt.stream);

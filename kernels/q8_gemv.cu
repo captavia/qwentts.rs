@@ -135,19 +135,18 @@ extern "C" __global__ void rms_norm_quantize_q8_soa_f32(
 }
 
 // 128-bit weight load with compile-time L2 cache policy:
-//   L2_CACHE = true  -> ld.global.cg (cache in L2 / honor persisting window, bypass SM L1)
+//   L2_CACHE = true  -> plain LDG.E.128 (honors CUaccessPolicyWindow persisting policy)
 //   L2_CACHE = false -> ld.global.cs (streaming evict-first, avoids polluting L2)
 template <bool L2_CACHE>
 __device__ __forceinline__ int4 load_w_i4(const int4* p) {
-    int4 v;
     if (L2_CACHE) {
-        asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        return *p;
     } else {
+        int4 v;
         asm volatile("ld.global.cs.v4.s32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        return v;
     }
-    return v;
 }
 
 __device__ __forceinline__ int dp4a_i4(const int4 a, const int4 x) {
