@@ -1,7 +1,8 @@
 use crate::gguf::{GgmlType, GgufFile};
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    sys as cuda_sys, CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+    PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use half::f16;
@@ -20,6 +21,48 @@ pub struct Q8SoaMatrix {
     pub ds: CudaSlice<f16>,
     pub nrows: usize,
     pub ncols: usize,
+    pub arena_ptrs: Option<(cuda_sys::CUdeviceptr, cuda_sys::CUdeviceptr)>,
+    pub l2_cached: bool,
+}
+
+impl Q8SoaMatrix {
+    pub fn new(qs: CudaSlice<i8>, ds: CudaSlice<f16>, nrows: usize, ncols: usize) -> Self {
+        Self {
+            qs,
+            ds,
+            nrows,
+            ncols,
+            arena_ptrs: None,
+            l2_cached: false,
+        }
+    }
+
+    #[inline]
+    pub fn aligned_soa_bytes(nrows: usize, ncols: usize) -> (usize, usize) {
+        let qs_bytes = (nrows * ncols + 255) & !255;
+        let ds_bytes = (nrows * (ncols / 32) * 2 + 255) & !255;
+        (qs_bytes, ds_bytes)
+    }
+
+    #[inline]
+    pub fn qs_ptr(&self, stream: &CudaStream) -> cuda_sys::CUdeviceptr {
+        if let Some((qp, _)) = self.arena_ptrs {
+            qp
+        } else {
+            let (p, _g) = self.qs.device_ptr(stream);
+            p
+        }
+    }
+
+    #[inline]
+    pub fn ds_ptr(&self, stream: &CudaStream) -> cuda_sys::CUdeviceptr {
+        if let Some((_, dp)) = self.arena_ptrs {
+            dp
+        } else {
+            let (p, _g) = self.ds.device_ptr(stream);
+            p
+        }
+    }
 }
 
 pub enum LinearWeight {
@@ -52,13 +95,31 @@ pub struct CudaKernels {
     pub quantize_row_q8_soa: CudaFunction,
     pub rms_norm_quantize_q8_soa_f32: CudaFunction,
     pub gemv_q8_0_soa_n1: CudaFunction,
+    pub gemv_q8_0_soa_n1_l2: CudaFunction,
+    pub gemv_q8_0_soa_n1_r1: CudaFunction,
+    pub gemv_q8_0_soa_n1_r1_l2: CudaFunction,
     pub gemv_q8_0_soa_n1_add: CudaFunction,
+    pub gemv_q8_0_soa_n1_add_l2: CudaFunction,
+    pub gemv_q8_0_soa_n1_add_r1: CudaFunction,
+    pub gemv_q8_0_soa_n1_add_r1_l2: CudaFunction,
     pub gemv_q8_0_soa_qkv_n1: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n1_l2: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n1_r1: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n1_r1_l2: CudaFunction,
     pub gemv_q8_0_soa_glu_q8_soa_n1: CudaFunction,
+    pub gemv_q8_0_soa_glu_q8_soa_n1_l2: CudaFunction,
+    pub gemv_q8_0_soa_glu_f32_n1: CudaFunction,
+    pub gemv_q8_0_soa_glu_f32_n1_l2: CudaFunction,
     pub gemv_q8_0_soa_n2: CudaFunction,
+    pub gemv_q8_0_soa_n2_l2: CudaFunction,
     pub gemv_q8_0_soa_n2_add: CudaFunction,
+    pub gemv_q8_0_soa_n2_add_l2: CudaFunction,
     pub gemv_q8_0_soa_qkv_n2: CudaFunction,
+    pub gemv_q8_0_soa_qkv_n2_l2: CudaFunction,
     pub gemv_q8_0_soa_glu_q8_soa_n2: CudaFunction,
+    pub gemv_q8_0_soa_glu_q8_soa_n2_l2: CudaFunction,
+    pub gemv_q8_0_soa_glu_f32_n2: CudaFunction,
+    pub gemv_q8_0_soa_glu_f32_n2_l2: CudaFunction,
     pub dequant_q8_0_soa_to_f16: CudaFunction,
     pub f32_to_f16: CudaFunction,
     pub f16_to_f32: CudaFunction,
@@ -145,6 +206,12 @@ pub struct CudaRuntime {
     pub stream: Arc<CudaStream>,
     pub kernels: CudaKernels,
 
+    // Hardware topology queried once at startup.
+    pub sm_count: usize,
+    pub l2_cache_bytes: usize,
+    pub max_persisting_l2_bytes: usize,
+    pub max_access_policy_window_bytes: usize,
+
     // Reusable scratchpads (grown on demand, uninitialized).
     pub w_f16_scratch: CudaSlice<f16>,
     pub x_f16_scratch: CudaSlice<f16>,
@@ -152,6 +219,7 @@ pub struct CudaRuntime {
     pub q8_1_ds: CudaSlice<f16>,
     pub q8_1_qs_b: CudaSlice<i8>,
     pub q8_1_ds_b: CudaSlice<f16>,
+    pub glu_f32_scratch: CudaSlice<f32>,
     pub codec_col_f16: CudaSlice<f16>,
     pub codec_tile_f32: CudaSlice<f32>,
     pub codec_gemm_f32: CudaSlice<f32>,
@@ -192,6 +260,27 @@ impl CudaRuntime {
             GEMM_F16_SM75_PTX
         };
 
+        let sm_count = ctx
+            .attribute(cuda_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let l2_cache_bytes = ctx
+            .attribute(cuda_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let max_persisting_l2_bytes = ctx
+            .attribute(
+                cuda_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        let max_access_policy_window_bytes = ctx
+            .attribute(
+                cuda_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+
         let m_q8 = ctx.load_module(Ptx::from_src(Q8_GEMV_PTX))
             .context("failed to load q8_gemv.ptx")?;
         let m_tr = ctx.load_module(Ptx::from_src(TRANSFORMER_OPS_PTX))
@@ -206,13 +295,31 @@ impl CudaRuntime {
             quantize_row_q8_soa: m_q8.load_function("quantize_row_q8_soa")?,
             rms_norm_quantize_q8_soa_f32: m_q8.load_function("rms_norm_quantize_q8_soa_f32")?,
             gemv_q8_0_soa_n1: m_q8.load_function("gemv_q8_0_soa_n1")?,
+            gemv_q8_0_soa_n1_l2: m_q8.load_function("gemv_q8_0_soa_n1_l2")?,
+            gemv_q8_0_soa_n1_r1: m_q8.load_function("gemv_q8_0_soa_n1_r1")?,
+            gemv_q8_0_soa_n1_r1_l2: m_q8.load_function("gemv_q8_0_soa_n1_r1_l2")?,
             gemv_q8_0_soa_n1_add: m_q8.load_function("gemv_q8_0_soa_n1_add")?,
+            gemv_q8_0_soa_n1_add_l2: m_q8.load_function("gemv_q8_0_soa_n1_add_l2")?,
+            gemv_q8_0_soa_n1_add_r1: m_q8.load_function("gemv_q8_0_soa_n1_add_r1")?,
+            gemv_q8_0_soa_n1_add_r1_l2: m_q8.load_function("gemv_q8_0_soa_n1_add_r1_l2")?,
             gemv_q8_0_soa_qkv_n1: m_q8.load_function("gemv_q8_0_soa_qkv_n1")?,
+            gemv_q8_0_soa_qkv_n1_l2: m_q8.load_function("gemv_q8_0_soa_qkv_n1_l2")?,
+            gemv_q8_0_soa_qkv_n1_r1: m_q8.load_function("gemv_q8_0_soa_qkv_n1_r1")?,
+            gemv_q8_0_soa_qkv_n1_r1_l2: m_q8.load_function("gemv_q8_0_soa_qkv_n1_r1_l2")?,
             gemv_q8_0_soa_glu_q8_soa_n1: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n1")?,
+            gemv_q8_0_soa_glu_q8_soa_n1_l2: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n1_l2")?,
+            gemv_q8_0_soa_glu_f32_n1: m_q8.load_function("gemv_q8_0_soa_glu_f32_n1")?,
+            gemv_q8_0_soa_glu_f32_n1_l2: m_q8.load_function("gemv_q8_0_soa_glu_f32_n1_l2")?,
             gemv_q8_0_soa_n2: m_q8.load_function("gemv_q8_0_soa_n2")?,
+            gemv_q8_0_soa_n2_l2: m_q8.load_function("gemv_q8_0_soa_n2_l2")?,
             gemv_q8_0_soa_n2_add: m_q8.load_function("gemv_q8_0_soa_n2_add")?,
+            gemv_q8_0_soa_n2_add_l2: m_q8.load_function("gemv_q8_0_soa_n2_add_l2")?,
             gemv_q8_0_soa_qkv_n2: m_q8.load_function("gemv_q8_0_soa_qkv_n2")?,
+            gemv_q8_0_soa_qkv_n2_l2: m_q8.load_function("gemv_q8_0_soa_qkv_n2_l2")?,
             gemv_q8_0_soa_glu_q8_soa_n2: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n2")?,
+            gemv_q8_0_soa_glu_q8_soa_n2_l2: m_q8.load_function("gemv_q8_0_soa_glu_q8_soa_n2_l2")?,
+            gemv_q8_0_soa_glu_f32_n2: m_q8.load_function("gemv_q8_0_soa_glu_f32_n2")?,
+            gemv_q8_0_soa_glu_f32_n2_l2: m_q8.load_function("gemv_q8_0_soa_glu_f32_n2_l2")?,
             dequant_q8_0_soa_to_f16: m_q8.load_function("dequant_q8_0_soa_to_f16")?,
             f32_to_f16: m_q8.load_function("f32_to_f16")?,
             f16_to_f32: m_q8.load_function("f16_to_f32")?,
@@ -301,6 +408,7 @@ impl CudaRuntime {
         let q8_1_ds = unsafe { stream.alloc::<f16>(2 * 128)? };      // 512 B
         let q8_1_qs_b = unsafe { stream.alloc::<i8>(2 * 4096)? };    // 8 KB
         let q8_1_ds_b = unsafe { stream.alloc::<f16>(2 * 128)? };    // 512 B
+        let glu_f32_scratch = unsafe { stream.alloc::<f32>(2 * 4096)? }; // 32 KB
         let codec_col_f16 = unsafe { stream.alloc::<f16>(1)? };
         let codec_tile_f32 = unsafe { stream.alloc::<f32>(1)? };
         let codec_gemm_f32 = unsafe { stream.alloc::<f32>(1)? };
@@ -313,12 +421,17 @@ impl CudaRuntime {
             ctx,
             stream,
             kernels,
+            sm_count,
+            l2_cache_bytes,
+            max_persisting_l2_bytes,
+            max_access_policy_window_bytes,
             w_f16_scratch,
             x_f16_scratch,
             q8_1_qs,
             q8_1_ds,
             q8_1_qs_b,
             q8_1_ds_b,
+            glu_f32_scratch,
             codec_col_f16,
             codec_tile_f32,
             codec_gemm_f32,
@@ -358,7 +471,97 @@ impl CudaRuntime {
         if self.q8_1_ds_b.len() < ds_elems {
             self.q8_1_ds_b = unsafe { self.stream.alloc::<f16>(ds_elems)? };
         }
+        if self.glu_f32_scratch.len() < qs_elems {
+            self.glu_f32_scratch = unsafe { self.stream.alloc::<f32>(qs_elems)? };
+        }
         Ok(())
+    }
+
+    /// Compute the L2-cache pinning byte budget for `CodePredictor` weights.
+    /// Returns 0 on small-L2 edge GPUs (< 4 MiB, e.g. Jetson Orin Nano 2 MiB L2)
+    /// unless overridden by `QWENTTS_L2_PIN_MB`.
+    pub fn code_pred_l2_pin_budget(&self) -> usize {
+        if let Ok(raw) = std::env::var("QWENTTS_L2_PIN_MB") {
+            if let Ok(mb) = raw.trim().parse::<usize>() {
+                let bytes = mb.saturating_mul(1024 * 1024);
+                return if self.max_access_policy_window_bytes > 0 {
+                    bytes.min(self.max_access_policy_window_bytes)
+                } else {
+                    bytes
+                };
+            }
+        }
+        if self.l2_cache_bytes < 4 * 1024 * 1024 {
+            return 0;
+        }
+        let safe_l2 = (self.l2_cache_bytes * 3) / 4;
+        if self.max_persisting_l2_bytes > 0 && self.max_access_policy_window_bytes > 0 {
+            safe_l2
+                .min(self.max_persisting_l2_bytes)
+                .min(self.max_access_policy_window_bytes)
+        } else {
+            self.l2_cache_bytes / 2
+        }
+    }
+
+    /// Best-effort configuration of a persisting L2 access policy window covering `[base_ptr, base_ptr + num_bytes)`.
+    /// Returns the persisted L2 cache size configured in bytes (or 0 if unsupported/rejected).
+    pub fn configure_l2_persisting_window(
+        &self,
+        base_ptr: cuda_sys::CUdeviceptr,
+        num_bytes: usize,
+    ) -> usize {
+        if num_bytes == 0 || self.max_persisting_l2_bytes == 0 || self.max_access_policy_window_bytes == 0 {
+            return 0;
+        }
+        let window_bytes = num_bytes.min(self.max_access_policy_window_bytes);
+        let safe_l2 = (self.l2_cache_bytes * 3) / 4;
+        let persist_bytes = window_bytes
+            .min(self.max_persisting_l2_bytes)
+            .min(if safe_l2 > 0 { safe_l2 } else { window_bytes });
+        if persist_bytes == 0 {
+            return 0;
+        }
+        unsafe {
+            if self.ctx.bind_to_thread().is_err() {
+                return 0;
+            }
+            if cuda_sys::cuCtxSetLimit(
+                cuda_sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+                persist_bytes,
+            ) != cuda_sys::CUresult::CUDA_SUCCESS
+            {
+                return 0;
+            }
+            let hit_ratio = (persist_bytes as f32 / window_bytes as f32).clamp(0.01, 1.0);
+            let attr = cuda_sys::CUstreamAttrValue {
+                accessPolicyWindow: cuda_sys::CUaccessPolicyWindow {
+                    base_ptr: base_ptr as *mut ::core::ffi::c_void,
+                    num_bytes: window_bytes,
+                    hitRatio: hit_ratio,
+                    hitProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING,
+                    missProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
+                },
+            };
+            if cuda_sys::cuStreamSetAttribute(
+                self.stream.cu_stream(),
+                cuda_sys::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                &attr,
+            ) != cuda_sys::CUresult::CUDA_SUCCESS
+            {
+                let _ = cuda_sys::cuCtxSetLimit(
+                    cuda_sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+                    0,
+                );
+                return 0;
+            }
+        }
+        persist_bytes
+    }
+
+    /// Best-effort reset of the stream's L2 persisting access policy window and context limit.
+    pub fn reset_l2_persisting_window(&self) {
+        reset_l2_persisting_window_raw(&self.ctx, &self.stream);
     }
 
     pub fn ensure_codec_col_f16(&mut self, elems: usize) -> Result<()> {
@@ -460,12 +663,102 @@ impl CudaRuntime {
         }
         // `raw_dev` dropped here (wait for repack kernel on this stream).
         self.stream.synchronize()?;
+        Ok(Q8SoaMatrix::new(qs, ds, nrows, ncols))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_q8_0_as_soa_into_arena(
+        &self,
+        raw_bytes: &[u8],
+        nrows: usize,
+        ncols: usize,
+        arena_base: cuda_sys::CUdeviceptr,
+        offset: &mut usize,
+        arena_len: usize,
+    ) -> Result<Q8SoaMatrix> {
+        if ncols % 32 != 0 {
+            bail!("upload_q8_0_as_soa_into_arena: ncols ({ncols}) must be multiple of 32");
+        }
+        let nb = ncols / 32;
+        let expected = nrows * nb * 34;
+        if raw_bytes.len() != expected {
+            bail!(
+                "upload_q8_0_as_soa_into_arena: byte len {} != expected {expected} (nrows={nrows}, ncols={ncols})",
+                raw_bytes.len()
+            );
+        }
+        let (qs_aligned, ds_aligned) = Q8SoaMatrix::aligned_soa_bytes(nrows, ncols);
+        if *offset + qs_aligned + ds_aligned > arena_len {
+            bail!(
+                "upload_q8_0_as_soa_into_arena: arena overflow ({} + {} + {} > {})",
+                *offset,
+                qs_aligned,
+                ds_aligned,
+                arena_len
+            );
+        }
+        let qs_ptr = arena_base + (*offset as u64);
+        let ds_ptr = qs_ptr + (qs_aligned as u64);
+        *offset += qs_aligned + ds_aligned;
+
+        let raw_dev = self.stream.clone_htod(raw_bytes)?;
+        let total_blocks = (nrows * nb) as u32;
+        let threads = 256u32;
+        let blocks = total_blocks.div_ceil(threads).min(65535);
+        let cfg = LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let nr = nrows as i32;
+        let nc = ncols as i32;
+        unsafe {
+            self.stream
+                .launch_builder(&self.kernels.q8_0_repack_to_soa)
+                .arg(&raw_dev)
+                .arg(&qs_ptr)
+                .arg(&ds_ptr)
+                .arg(&nr)
+                .arg(&nc)
+                .launch(cfg)?;
+        }
+        self.stream.synchronize()?;
+
+        // Tiny placeholder slices; actual device addresses come from `arena_ptrs`.
+        let qs = unsafe { self.stream.alloc::<i8>(1)? };
+        let ds = unsafe { self.stream.alloc::<f16>(1)? };
         Ok(Q8SoaMatrix {
             qs,
             ds,
             nrows,
             ncols,
+            arena_ptrs: Some((qs_ptr, ds_ptr)),
+            l2_cached: true,
         })
+    }
+
+    pub fn load_linear_q8_into_arena(
+        &self,
+        gf: &GgufFile,
+        name: &str,
+        arena_base: cuda_sys::CUdeviceptr,
+        offset: &mut usize,
+        arena_len: usize,
+    ) -> Result<Q8SoaMatrix> {
+        let info = gf.tensor_info(name)?;
+        if info.dims.len() != 2 {
+            bail!("expected 2D tensor for '{name}', got {:?}", info.dims);
+        }
+        let ncols = info.dims[0];
+        let nrows = info.dims[1];
+        if info.dtype != GgmlType::Q8_0 {
+            bail!(
+                "expected Q8_0 for '{name}', got {:?} (Stage 1 supports Q8_0 linear weights)",
+                info.dtype
+            );
+        }
+        let raw = gf.tensor_bytes(name)?;
+        self.upload_q8_0_as_soa_into_arena(raw, nrows, ncols, arena_base, offset, arena_len)
     }
 
     pub fn load_linear_q8(&self, gf: &GgufFile, name: &str) -> Result<Q8SoaMatrix> {
@@ -502,5 +795,32 @@ impl CudaRuntime {
                 Ok(LinearWeight::F16 { data, nrows, ncols })
             }
         }
+    }
+}
+
+pub(crate) fn reset_l2_persisting_window_raw(ctx: &CudaContext, stream: &CudaStream) {
+    unsafe {
+        if ctx.bind_to_thread().is_err() {
+            return;
+        }
+        let attr = cuda_sys::CUstreamAttrValue {
+            accessPolicyWindow: cuda_sys::CUaccessPolicyWindow {
+                base_ptr: std::ptr::null_mut(),
+                num_bytes: 0,
+                hitRatio: 0.0,
+                hitProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+                missProp: cuda_sys::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+            },
+        };
+        let _ = cuda_sys::cuStreamSetAttribute(
+            stream.cu_stream(),
+            cuda_sys::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+            &attr,
+        );
+        let _ = cuda_sys::cuCtxResetPersistingL2Cache();
+        let _ = cuda_sys::cuCtxSetLimit(
+            cuda_sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+            0,
+        );
     }
 }

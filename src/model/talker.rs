@@ -437,16 +437,12 @@ impl TalkerModel {
         let mut qs_host = Vec::with_capacity(self.num_code_groups);
         let mut ds_host = Vec::with_capacity(self.num_code_groups);
         {
-            let (qp, _gq) = self.codec_embd.qs.device_ptr(&rt.stream);
-            let (dp, _gd) = self.codec_embd.ds.device_ptr(&rt.stream);
-            qs_host.push(qp);
-            ds_host.push(dp);
+            qs_host.push(self.codec_embd.qs_ptr(&rt.stream));
+            ds_host.push(self.codec_embd.ds_ptr(&rt.stream));
         }
         for table in cp_codec_embds {
-            let (qp, _gq) = table.qs.device_ptr(&rt.stream);
-            let (dp, _gd) = table.ds.device_ptr(&rt.stream);
-            qs_host.push(qp);
-            ds_host.push(dp);
+            qs_host.push(table.qs_ptr(&rt.stream));
+            ds_host.push(table.ds_ptr(&rt.stream));
         }
         self.d_embed_qs_ptrs = Some(rt.stream.clone_htod(&qs_host)?);
         self.d_embed_ds_ptrs = Some(rt.stream.clone_htod(&ds_host)?);

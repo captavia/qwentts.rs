@@ -148,11 +148,13 @@ pub fn dequant_q8_soa_to_f16(
         block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
+    let w_qs = w.qs_ptr(&rt.stream);
+    let w_ds = w.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
             .launch_builder(&rt.kernels.dequant_q8_0_soa_to_f16)
-            .arg(&w.qs)
-            .arg(&w.ds)
+            .arg(&w_qs)
+            .arg(&w_ds)
             .arg(dst)
             .arg(&m)
             .arg(&k)
@@ -192,9 +194,11 @@ pub fn gemm_q8_f16_to_f32_tn(
     let ni = t_rows as i32;
     let ki = k as i32;
     let null_ptr: u64 = 0;
+    let w_qs = w.qs_ptr(&rt.stream);
+    let w_ds = w.ds_ptr(&rt.stream);
     unsafe {
         let mut b = rt.stream.launch_builder(func);
-        b.arg(&w.qs).arg(&w.ds).arg(x_f16);
+        b.arg(&w_qs).arg(&w_ds).arg(x_f16);
         if let Some(bias_buf) = bias {
             b.arg(bias_buf);
         } else {
@@ -335,6 +339,15 @@ pub fn cast_x_to_f16_scratch(rt: &mut CudaRuntime, x: &CudaSlice<f32>, elems: us
     Ok(())
 }
 
+#[inline]
+fn gemv_smem_bytes(k: usize, t_rows: usize) -> u32 {
+    if k <= 4096 {
+        (t_rows * (k + (k >> 3))) as u32
+    } else {
+        0
+    }
+}
+
 /// Single GEMV reading pre-quantized SoA Q8 (`rt.q8_1_qs` / `rt.q8_1_ds`).
 pub fn gemv_q8_soa_from_q8_1(
     rt: &CudaRuntime,
@@ -348,23 +361,60 @@ pub fn gemv_q8_soa_from_q8_1(
     let k = w.ncols;
     let mi = m as i32;
     let ki = k as i32;
-    let warps_per_block = 8u32;
-    let rows_per_block = if t_rows == 1 { warps_per_block * 2 } else { warps_per_block };
-    let cfg = LaunchConfig {
-        grid_dim: ((m as u32).div_ceil(rows_per_block), 1, 1),
-        block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
-    };
-    let func = if t_rows == 1 {
-        &rt.kernels.gemv_q8_0_soa_n1
+    let (cfg, func) = if t_rows == 1 {
+        let use_fine_r1 = m < rt.sm_count * 96;
+        let (warps_per_block, rows_per_block, f) = if use_fine_r1 {
+            (
+                4u32,
+                4u32,
+                if w.l2_cached {
+                    &rt.kernels.gemv_q8_0_soa_n1_r1_l2
+                } else {
+                    &rt.kernels.gemv_q8_0_soa_n1_r1
+                },
+            )
+        } else {
+            (
+                8u32,
+                16u32,
+                if w.l2_cached {
+                    &rt.kernels.gemv_q8_0_soa_n1_l2
+                } else {
+                    &rt.kernels.gemv_q8_0_soa_n1
+                },
+            )
+        };
+        (
+            LaunchConfig {
+                grid_dim: ((m as u32).div_ceil(rows_per_block), 1, 1),
+                block_dim: (32, warps_per_block, 1),
+                shared_mem_bytes: gemv_smem_bytes(k, 1),
+            },
+            f,
+        )
     } else {
-        &rt.kernels.gemv_q8_0_soa_n2
+        let warps_per_block = if m < rt.sm_count * 48 { 4u32 } else { 8u32 };
+        let f = if w.l2_cached {
+            &rt.kernels.gemv_q8_0_soa_n2_l2
+        } else {
+            &rt.kernels.gemv_q8_0_soa_n2
+        };
+        (
+            LaunchConfig {
+                grid_dim: ((m as u32).div_ceil(warps_per_block), 1, 1),
+                block_dim: (32, warps_per_block, 1),
+                shared_mem_bytes: gemv_smem_bytes(k, 2),
+            },
+            f,
+        )
     };
+    let w_qs = w.qs_ptr(&rt.stream);
+    let w_ds = w.ds_ptr(&rt.stream);
     let null_ptr: u64 = 0;
     unsafe {
         let mut b = rt.stream.launch_builder(func);
-        b.arg(&w.qs)
-            .arg(&w.ds)
+        b.arg(&w_qs)
+            .arg(&w_ds)
             .arg(&rt.q8_1_qs)
             .arg(&rt.q8_1_ds);
         if let Some(bias_buf) = bias {
@@ -388,17 +438,40 @@ fn launch_gemv_n1_add(
     let k = w.ncols;
     let mi = m as i32;
     let ki = k as i32;
-    let warps_per_block = 8u32;
-    let cfg = LaunchConfig {
-        grid_dim: ((m as u32).div_ceil(warps_per_block * 2), 1, 1),
-        block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
+    let use_fine_r1 = m < rt.sm_count * 96;
+    let (warps_per_block, rows_per_block, func) = if use_fine_r1 {
+        (
+            4u32,
+            4u32,
+            if w.l2_cached {
+                &rt.kernels.gemv_q8_0_soa_n1_add_r1_l2
+            } else {
+                &rt.kernels.gemv_q8_0_soa_n1_add_r1
+            },
+        )
+    } else {
+        (
+            8u32,
+            16u32,
+            if w.l2_cached {
+                &rt.kernels.gemv_q8_0_soa_n1_add_l2
+            } else {
+                &rt.kernels.gemv_q8_0_soa_n1_add
+            },
+        )
     };
+    let cfg = LaunchConfig {
+        grid_dim: ((m as u32).div_ceil(rows_per_block), 1, 1),
+        block_dim: (32, warps_per_block, 1),
+        shared_mem_bytes: gemv_smem_bytes(k, 1),
+    };
+    let w_qs = w.qs_ptr(&rt.stream);
+    let w_ds = w.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_n1_add)
-            .arg(&w.qs)
-            .arg(&w.ds)
+            .launch_builder(func)
+            .arg(&w_qs)
+            .arg(&w_ds)
             .arg(x_qs)
             .arg(x_ds)
             .arg(y_inout)
@@ -427,29 +500,37 @@ pub fn gemv_q8_soa_n1_add_from_q8_1_b(
     launch_gemv_n1_add(rt, w, &rt.q8_1_qs_b, &rt.q8_1_ds_b, y_inout)
 }
 
-/// Fused GEMV + in-place residual add for N = 2 reading `rt.q8_1_qs` / `rt.q8_1_ds`.
-pub fn gemv_q8_soa_n2_add_from_q8_1(
+fn launch_gemv_n2_add(
     rt: &CudaRuntime,
     w: &Q8SoaMatrix,
+    x_qs: &CudaSlice<i8>,
+    x_ds: &CudaSlice<f16>,
     y_inout: &mut CudaSlice<f32>,
 ) -> Result<()> {
     let m = w.nrows;
     let k = w.ncols;
     let mi = m as i32;
     let ki = k as i32;
-    let warps_per_block = 8u32;
+    let warps_per_block = if m < rt.sm_count * 48 { 4u32 } else { 8u32 };
+    let func = if w.l2_cached {
+        &rt.kernels.gemv_q8_0_soa_n2_add_l2
+    } else {
+        &rt.kernels.gemv_q8_0_soa_n2_add
+    };
     let cfg = LaunchConfig {
         grid_dim: ((m as u32).div_ceil(warps_per_block), 1, 1),
         block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
+        shared_mem_bytes: gemv_smem_bytes(k, 2),
     };
+    let w_qs = w.qs_ptr(&rt.stream);
+    let w_ds = w.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_n2_add)
-            .arg(&w.qs)
-            .arg(&w.ds)
-            .arg(&rt.q8_1_qs)
-            .arg(&rt.q8_1_ds)
+            .launch_builder(func)
+            .arg(&w_qs)
+            .arg(&w_ds)
+            .arg(x_qs)
+            .arg(x_ds)
             .arg(y_inout)
             .arg(&mi)
             .arg(&ki)
@@ -458,35 +539,22 @@ pub fn gemv_q8_soa_n2_add_from_q8_1(
     Ok(())
 }
 
+/// Fused GEMV + in-place residual add for N = 2 reading `rt.q8_1_qs` / `rt.q8_1_ds`.
+pub fn gemv_q8_soa_n2_add_from_q8_1(
+    rt: &CudaRuntime,
+    w: &Q8SoaMatrix,
+    y_inout: &mut CudaSlice<f32>,
+) -> Result<()> {
+    launch_gemv_n2_add(rt, w, &rt.q8_1_qs, &rt.q8_1_ds, y_inout)
+}
+
 /// Fused GEMV + in-place residual add for N = 2 reading secondary buffer `rt.q8_1_qs_b` / `rt.q8_1_ds_b`.
 pub fn gemv_q8_soa_n2_add_from_q8_1_b(
     rt: &CudaRuntime,
     w: &Q8SoaMatrix,
     y_inout: &mut CudaSlice<f32>,
 ) -> Result<()> {
-    let m = w.nrows;
-    let k = w.ncols;
-    let mi = m as i32;
-    let ki = k as i32;
-    let warps_per_block = 8u32;
-    let cfg = LaunchConfig {
-        grid_dim: ((m as u32).div_ceil(warps_per_block), 1, 1),
-        block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
-    };
-    unsafe {
-        rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_n2_add)
-            .arg(&w.qs)
-            .arg(&w.ds)
-            .arg(&rt.q8_1_qs_b)
-            .arg(&rt.q8_1_ds_b)
-            .arg(y_inout)
-            .arg(&mi)
-            .arg(&ki)
-            .launch(cfg)?;
-    }
-    Ok(())
+    launch_gemv_n2_add(rt, w, &rt.q8_1_qs_b, &rt.q8_1_ds_b, y_inout)
 }
 
 /// Fused Q/K/V GEMV for N = 1 reading `rt.q8_1_qs` / `rt.q8_1_ds` once.
@@ -505,25 +573,53 @@ pub fn gemv_q8_soa_qkv_n1_from_q8_1(
     let mv = wv.nrows;
     let kk = wq.ncols;
     let m_tot = mq + mk + mv;
-    let warps_per_block = 8u32;
+    let l2 = wq.l2_cached && wk.l2_cached && wv.l2_cached;
+    let use_fine_r1 = m_tot < rt.sm_count * 96;
+    let (warps_per_block, rows_per_block, func) = if use_fine_r1 {
+        (
+            4u32,
+            4u32,
+            if l2 {
+                &rt.kernels.gemv_q8_0_soa_qkv_n1_r1_l2
+            } else {
+                &rt.kernels.gemv_q8_0_soa_qkv_n1_r1
+            },
+        )
+    } else {
+        (
+            8u32,
+            16u32,
+            if l2 {
+                &rt.kernels.gemv_q8_0_soa_qkv_n1_l2
+            } else {
+                &rt.kernels.gemv_q8_0_soa_qkv_n1
+            },
+        )
+    };
     let cfg = LaunchConfig {
-        grid_dim: ((m_tot as u32).div_ceil(warps_per_block * 2), 1, 1),
+        grid_dim: ((m_tot as u32).div_ceil(rows_per_block), 1, 1),
         block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
+        shared_mem_bytes: gemv_smem_bytes(kk, 1),
     };
     let mqi = mq as i32;
     let mki = mk as i32;
     let mvi = mv as i32;
     let ki = kk as i32;
+    let wq_qs = wq.qs_ptr(&rt.stream);
+    let wq_ds = wq.ds_ptr(&rt.stream);
+    let wk_qs = wk.qs_ptr(&rt.stream);
+    let wk_ds = wk.ds_ptr(&rt.stream);
+    let wv_qs = wv.qs_ptr(&rt.stream);
+    let wv_ds = wv.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_qkv_n1)
-            .arg(&wq.qs)
-            .arg(&wq.ds)
-            .arg(&wk.qs)
-            .arg(&wk.ds)
-            .arg(&wv.qs)
-            .arg(&wv.ds)
+            .launch_builder(func)
+            .arg(&wq_qs)
+            .arg(&wq_ds)
+            .arg(&wk_qs)
+            .arg(&wk_ds)
+            .arg(&wv_qs)
+            .arg(&wv_ds)
             .arg(&rt.q8_1_qs)
             .arg(&rt.q8_1_ds)
             .arg(q)
@@ -554,25 +650,37 @@ pub fn gemv_q8_soa_qkv_n2_from_q8_1(
     let mv = wv.nrows;
     let kk = wq.ncols;
     let m_tot = mq + mk + mv;
-    let warps_per_block = 8u32;
+    let l2 = wq.l2_cached && wk.l2_cached && wv.l2_cached;
+    let warps_per_block = if m_tot < rt.sm_count * 48 { 4u32 } else { 8u32 };
+    let func = if l2 {
+        &rt.kernels.gemv_q8_0_soa_qkv_n2_l2
+    } else {
+        &rt.kernels.gemv_q8_0_soa_qkv_n2
+    };
     let cfg = LaunchConfig {
         grid_dim: ((m_tot as u32).div_ceil(warps_per_block), 1, 1),
         block_dim: (32, warps_per_block, 1),
-        shared_mem_bytes: 0,
+        shared_mem_bytes: gemv_smem_bytes(kk, 2),
     };
     let mqi = mq as i32;
     let mki = mk as i32;
     let mvi = mv as i32;
     let ki = kk as i32;
+    let wq_qs = wq.qs_ptr(&rt.stream);
+    let wq_ds = wq.ds_ptr(&rt.stream);
+    let wk_qs = wk.qs_ptr(&rt.stream);
+    let wk_ds = wk.ds_ptr(&rt.stream);
+    let wv_qs = wv.qs_ptr(&rt.stream);
+    let wv_ds = wv.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_qkv_n2)
-            .arg(&wq.qs)
-            .arg(&wq.ds)
-            .arg(&wk.qs)
-            .arg(&wk.ds)
-            .arg(&wv.qs)
-            .arg(&wv.ds)
+            .launch_builder(func)
+            .arg(&wq_qs)
+            .arg(&wq_ds)
+            .arg(&wk_qs)
+            .arg(&wk_ds)
+            .arg(&wv_qs)
+            .arg(&wv_ds)
             .arg(&rt.q8_1_qs)
             .arg(&rt.q8_1_ds)
             .arg(q)
@@ -599,18 +707,73 @@ pub fn gemv_q8_soa_glu_q8_soa_n1_to_b(
     debug_assert!(rt.q8_1_qs_b.len() >= m && rt.q8_1_ds_b.len() >= m / 32);
     let mi = m as i32;
     let ki = k as i32;
+    let l2 = wg.l2_cached && wu.l2_cached;
+    let use_fine_glu = (m / 32) < rt.sm_count * 6 && rt.glu_f32_scratch.len() >= m;
+    let wg_qs = wg.qs_ptr(&rt.stream);
+    let wg_ds = wg.ds_ptr(&rt.stream);
+    let wu_qs = wu.qs_ptr(&rt.stream);
+    let wu_ds = wu.ds_ptr(&rt.stream);
+
+    if use_fine_glu {
+        let func = if l2 {
+            &rt.kernels.gemv_q8_0_soa_glu_f32_n1_l2
+        } else {
+            &rt.kernels.gemv_q8_0_soa_glu_f32_n1
+        };
+        let cfg = LaunchConfig {
+            grid_dim: ((m as u32).div_ceil(4), 1, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: gemv_smem_bytes(k, 1),
+        };
+        let (glu_ptr, _g) = rt.glu_f32_scratch.device_ptr(&rt.stream);
+        unsafe {
+            rt.stream
+                .launch_builder(func)
+                .arg(&wg_qs)
+                .arg(&wg_ds)
+                .arg(&wu_qs)
+                .arg(&wu_ds)
+                .arg(&rt.q8_1_qs)
+                .arg(&rt.q8_1_ds)
+                .arg(&glu_ptr)
+                .arg(&mi)
+                .arg(&ki)
+                .launch(cfg)?;
+            let one_i = 1i32;
+            let qcfg = LaunchConfig {
+                grid_dim: (((m / 32) as u32).div_ceil(4), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            rt.stream
+                .launch_builder(&rt.kernels.quantize_row_q8_soa)
+                .arg(&glu_ptr)
+                .arg(&mut rt.q8_1_qs_b)
+                .arg(&mut rt.q8_1_ds_b)
+                .arg(&mi)
+                .arg(&one_i)
+                .launch(qcfg)?;
+        }
+        return Ok(());
+    }
+
+    let func = if l2 {
+        &rt.kernels.gemv_q8_0_soa_glu_q8_soa_n1_l2
+    } else {
+        &rt.kernels.gemv_q8_0_soa_glu_q8_soa_n1
+    };
     let cfg = LaunchConfig {
         grid_dim: ((m / 32) as u32, 1, 1),
         block_dim: (32, 8, 1),
-        shared_mem_bytes: 0,
+        shared_mem_bytes: gemv_smem_bytes(k, 1),
     };
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_glu_q8_soa_n1)
-            .arg(&wg.qs)
-            .arg(&wg.ds)
-            .arg(&wu.qs)
-            .arg(&wu.ds)
+            .launch_builder(func)
+            .arg(&wg_qs)
+            .arg(&wg_ds)
+            .arg(&wu_qs)
+            .arg(&wu_ds)
             .arg(&rt.q8_1_qs)
             .arg(&rt.q8_1_ds)
             .arg(&mut rt.q8_1_qs_b)
@@ -634,18 +797,73 @@ pub fn gemv_q8_soa_glu_q8_soa_n2_to_b(
     debug_assert!(rt.q8_1_qs_b.len() >= 2 * m && rt.q8_1_ds_b.len() >= 2 * (m / 32));
     let mi = m as i32;
     let ki = k as i32;
+    let l2 = wg.l2_cached && wu.l2_cached;
+    let use_fine_glu = (m / 32) < rt.sm_count * 6 && rt.glu_f32_scratch.len() >= 2 * m;
+    let wg_qs = wg.qs_ptr(&rt.stream);
+    let wg_ds = wg.ds_ptr(&rt.stream);
+    let wu_qs = wu.qs_ptr(&rt.stream);
+    let wu_ds = wu.ds_ptr(&rt.stream);
+
+    if use_fine_glu {
+        let func = if l2 {
+            &rt.kernels.gemv_q8_0_soa_glu_f32_n2_l2
+        } else {
+            &rt.kernels.gemv_q8_0_soa_glu_f32_n2
+        };
+        let cfg = LaunchConfig {
+            grid_dim: ((m as u32).div_ceil(4), 1, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: gemv_smem_bytes(k, 2),
+        };
+        let (glu_ptr, _g) = rt.glu_f32_scratch.device_ptr(&rt.stream);
+        unsafe {
+            rt.stream
+                .launch_builder(func)
+                .arg(&wg_qs)
+                .arg(&wg_ds)
+                .arg(&wu_qs)
+                .arg(&wu_ds)
+                .arg(&rt.q8_1_qs)
+                .arg(&rt.q8_1_ds)
+                .arg(&glu_ptr)
+                .arg(&mi)
+                .arg(&ki)
+                .launch(cfg)?;
+            let two_i = 2i32;
+            let qcfg = LaunchConfig {
+                grid_dim: (((2 * (m / 32)) as u32).div_ceil(4), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            rt.stream
+                .launch_builder(&rt.kernels.quantize_row_q8_soa)
+                .arg(&glu_ptr)
+                .arg(&mut rt.q8_1_qs_b)
+                .arg(&mut rt.q8_1_ds_b)
+                .arg(&mi)
+                .arg(&two_i)
+                .launch(qcfg)?;
+        }
+        return Ok(());
+    }
+
+    let func = if l2 {
+        &rt.kernels.gemv_q8_0_soa_glu_q8_soa_n2_l2
+    } else {
+        &rt.kernels.gemv_q8_0_soa_glu_q8_soa_n2
+    };
     let cfg = LaunchConfig {
         grid_dim: ((m / 32) as u32, 1, 1),
-        block_dim: (32, 32, 1),
-        shared_mem_bytes: 0,
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: gemv_smem_bytes(k, 2),
     };
     unsafe {
         rt.stream
-            .launch_builder(&rt.kernels.gemv_q8_0_soa_glu_q8_soa_n2)
-            .arg(&wg.qs)
-            .arg(&wg.ds)
-            .arg(&wu.qs)
-            .arg(&wu.ds)
+            .launch_builder(func)
+            .arg(&wg_qs)
+            .arg(&wg_ds)
+            .arg(&wu_qs)
+            .arg(&wu_ds)
             .arg(&rt.q8_1_qs)
             .arg(&rt.q8_1_ds)
             .arg(&mut rt.q8_1_qs_b)
@@ -2163,11 +2381,13 @@ pub fn embed_gather_q8_soa(
         block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
+    let t_qs = table.qs_ptr(&rt.stream);
+    let t_ds = table.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
             .launch_builder(&rt.kernels.embed_gather_q8_0_soa)
-            .arg(&table.qs)
-            .arg(&table.ds)
+            .arg(&t_qs)
+            .arg(&t_ds)
             .arg(&row_id)
             .arg(out)
             .arg(&dim)
@@ -2190,11 +2410,13 @@ pub fn embed_gather_q8_soa_indirect(
         block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
+    let t_qs = table.qs_ptr(&rt.stream);
+    let t_ds = table.ds_ptr(&rt.stream);
     unsafe {
         rt.stream
             .launch_builder(&rt.kernels.embed_gather_q8_0_soa_indirect)
-            .arg(&table.qs)
-            .arg(&table.ds)
+            .arg(&t_qs)
+            .arg(&t_ds)
             .arg(id_ptr)
             .arg(out)
             .arg(&dim)
@@ -2361,16 +2583,12 @@ pub fn sum_ref_codes_batch(
     let mut qs_host = Vec::with_capacity(num_groups);
     let mut ds_host = Vec::with_capacity(num_groups);
     {
-        let (qp, _gq) = talker_codec_embd.qs.device_ptr(&rt.stream);
-        let (dp, _gd) = talker_codec_embd.ds.device_ptr(&rt.stream);
-        qs_host.push(qp);
-        ds_host.push(dp);
+        qs_host.push(talker_codec_embd.qs_ptr(&rt.stream));
+        ds_host.push(talker_codec_embd.ds_ptr(&rt.stream));
     }
     for g in 0..(num_groups - 1) {
-        let (qp, _gq) = cp_codec_embds[g].qs.device_ptr(&rt.stream);
-        let (dp, _gd) = cp_codec_embds[g].ds.device_ptr(&rt.stream);
-        qs_host.push(qp);
-        ds_host.push(dp);
+        qs_host.push(cp_codec_embds[g].qs_ptr(&rt.stream));
+        ds_host.push(cp_codec_embds[g].ds_ptr(&rt.stream));
     }
     let qs_dev = rt.stream.clone_htod(&qs_host)?;
     let ds_dev = rt.stream.clone_htod(&ds_host)?;

@@ -139,13 +139,16 @@ impl TtsEngine {
 
         if !cfg.quiet {
             eprintln!(
-                "[Engine] Loaded in {:.1} ms (talker={} {} {}L, code_pred={}L, codec_tfm={}L)",
+                "[Engine] Loaded in {:.1} ms (talker={} {} {}L, code_pred={}L, codec_tfm={}L | sm={} L2={:.0}MiB cp_l2_pin={:.1}MiB)",
                 t0.elapsed().as_secs_f64() * 1000.0,
                 talker.model_size,
                 talker.model_type,
                 talker.num_layers,
                 code_predictor.num_layers,
-                codec_decoder.tfm_layers
+                codec_decoder.tfm_layers,
+                rt.sm_count,
+                rt.l2_cache_bytes as f64 / (1024.0 * 1024.0),
+                code_predictor.l2_pinned_bytes as f64 / (1024.0 * 1024.0),
             );
         }
 

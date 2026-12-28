@@ -1,4 +1,4 @@
-use cudarc::driver::{LaunchConfig, PushKernelArg};
+use cudarc::driver::{sys as cuda_sys, DevicePtr, LaunchConfig, PushKernelArg};
 use half::f16;
 use qwentts_rs::cuda::{ops, CudaRuntime, Q8SoaMatrix};
 use qwentts_rs::philox::philox_uniform_one;
@@ -65,12 +65,12 @@ fn det_q8_soa(rt: &CudaRuntime, nrows: usize, ncols: usize, seed: u32) -> (Q8Soa
         }
     }
     (
-        Q8SoaMatrix {
-            qs: rt.stream.clone_htod(&qs).unwrap(),
-            ds: rt.stream.clone_htod(&ds).unwrap(),
+        Q8SoaMatrix::new(
+            rt.stream.clone_htod(&qs).unwrap(),
+            rt.stream.clone_htod(&ds).unwrap(),
             nrows,
             ncols,
-        },
+        ),
         f32_ref,
     )
 }
@@ -925,4 +925,374 @@ fn bench_orin_vram_and_kernel_speedups() {
     rt.stream.synchronize().unwrap();
     let new_rope_us = t8.elapsed().as_secs_f64() * 1e6 / 500.0;
     eprintln!("[Bench] QK-Norm+RoPE+KV write (16Q/8KV): legacy={old_rope_us:.1} us vs table_1warp={new_rope_us:.1} us ({:.2}x)", old_rope_us / new_rope_us);
+}
+
+#[test]
+fn gpu_adaptive_gemv_and_l2_persist_parity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut rt) = try_cuda_runtime() else {
+        return;
+    };
+    rt.ensure_q8_1_scratch(2, 4096).unwrap();
+
+    // 1. N=1 ROWS_PER_WARP=1 (_r1 / _r1_l2) vs ROWS_PER_WARP=2 (base / _l2) on odd row counts.
+    let (mq, mk, mv, k) = (259usize, 129usize, 129usize, 1024usize);
+    let (wq, _) = det_q8_soa(&rt, mq, k, 201);
+    let (wk, _) = det_q8_soa(&rt, mk, k, 202);
+    let (wv, _) = det_q8_soa(&rt, mv, k, 203);
+    let x1_h = det_vec_f32(k, 1.0, 0.0, 204);
+    let x1_d = rt.upload_f32(&x1_h).unwrap();
+    let b_h = det_vec_f32(mq, 0.2, 0.0, 205);
+    let b_d = rt.upload_f32(&b_h).unwrap();
+    let smem1 = (k + (k >> 3)) as u32;
+    let (mqi, mki, mvi, ki) = (mq as i32, mk as i32, mv as i32, k as i32);
+
+    ops::quantize_into_scratch(&mut rt, &x1_d, k, 1).unwrap();
+
+    let mut y_r2 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    let mut y_r2_l2 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    let mut y_r1 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    let mut y_r1_l2 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    unsafe {
+        let wq_qs = wq.qs_ptr(&rt.stream);
+        let wq_ds = wq.ds_ptr(&rt.stream);
+        for (f, out, wpb, rpb) in [
+            (&rt.kernels.gemv_q8_0_soa_n1, &mut y_r2, 8u32, 16u32),
+            (&rt.kernels.gemv_q8_0_soa_n1_l2, &mut y_r2_l2, 8u32, 16u32),
+            (&rt.kernels.gemv_q8_0_soa_n1_r1, &mut y_r1, 4u32, 4u32),
+            (&rt.kernels.gemv_q8_0_soa_n1_r1_l2, &mut y_r1_l2, 4u32, 4u32),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wq_qs)
+                .arg(&wq_ds)
+                .arg(&rt.q8_1_qs)
+                .arg(&rt.q8_1_ds)
+                .arg(&b_d)
+                .arg(out)
+                .arg(&mqi)
+                .arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((mq as u32).div_ceil(rpb), 1, 1),
+                    block_dim: (32, wpb, 1),
+                    shared_mem_bytes: smem1,
+                })
+                .unwrap();
+        }
+    }
+    let h_r2 = rt.stream.clone_dtoh(&y_r2).unwrap();
+    for (label, buf) in [("r2_l2", &y_r2_l2), ("r1", &y_r1), ("r1_l2", &y_r1_l2)] {
+        let h = rt.stream.clone_dtoh(buf).unwrap();
+        let diff = max_abs_diff(&h_r2, &h);
+        assert!(diff <= 1e-4, "n1 {label} vs r2 max_diff={diff}");
+    }
+
+    // n1_add
+    let init_h = det_vec_f32(mq, 1.0, 0.0, 206);
+    let mut a_r2 = rt.upload_f32(&init_h).unwrap();
+    let mut a_r1 = rt.upload_f32(&init_h).unwrap();
+    let mut a_r1_l2 = rt.upload_f32(&init_h).unwrap();
+    unsafe {
+        let wq_qs = wq.qs_ptr(&rt.stream);
+        let wq_ds = wq.ds_ptr(&rt.stream);
+        for (f, out, wpb, rpb) in [
+            (&rt.kernels.gemv_q8_0_soa_n1_add, &mut a_r2, 8u32, 16u32),
+            (&rt.kernels.gemv_q8_0_soa_n1_add_r1, &mut a_r1, 4u32, 4u32),
+            (&rt.kernels.gemv_q8_0_soa_n1_add_r1_l2, &mut a_r1_l2, 4u32, 4u32),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wq_qs)
+                .arg(&wq_ds)
+                .arg(&rt.q8_1_qs)
+                .arg(&rt.q8_1_ds)
+                .arg(out)
+                .arg(&mqi)
+                .arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((mq as u32).div_ceil(rpb), 1, 1),
+                    block_dim: (32, wpb, 1),
+                    shared_mem_bytes: smem1,
+                })
+                .unwrap();
+        }
+    }
+    let ha_r2 = rt.stream.clone_dtoh(&a_r2).unwrap();
+    assert!(max_abs_diff(&ha_r2, &rt.stream.clone_dtoh(&a_r1).unwrap()) <= 1e-4);
+    assert!(max_abs_diff(&ha_r2, &rt.stream.clone_dtoh(&a_r1_l2).unwrap()) <= 1e-4);
+
+    // qkv_n1
+    let m_tot = mq + mk + mv;
+    let mut q_r2 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    let mut k_r2 = unsafe { rt.stream.alloc::<f32>(mk).unwrap() };
+    let mut v_r2 = unsafe { rt.stream.alloc::<f32>(mv).unwrap() };
+    let mut q_r1 = unsafe { rt.stream.alloc::<f32>(mq).unwrap() };
+    let mut k_r1 = unsafe { rt.stream.alloc::<f32>(mk).unwrap() };
+    let mut v_r1 = unsafe { rt.stream.alloc::<f32>(mv).unwrap() };
+    unsafe {
+        let (wqq, wqd) = (wq.qs_ptr(&rt.stream), wq.ds_ptr(&rt.stream));
+        let (wkq, wkd) = (wk.qs_ptr(&rt.stream), wk.ds_ptr(&rt.stream));
+        let (wvq, wvd) = (wv.qs_ptr(&rt.stream), wv.ds_ptr(&rt.stream));
+        for (f, qd, kd, vd, wpb, rpb) in [
+            (&rt.kernels.gemv_q8_0_soa_qkv_n1, &mut q_r2, &mut k_r2, &mut v_r2, 8u32, 16u32),
+            (&rt.kernels.gemv_q8_0_soa_qkv_n1_r1_l2, &mut q_r1, &mut k_r1, &mut v_r1, 4u32, 4u32),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wqq).arg(&wqd).arg(&wkq).arg(&wkd).arg(&wvq).arg(&wvd)
+                .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+                .arg(qd).arg(kd).arg(vd)
+                .arg(&mqi).arg(&mki).arg(&mvi).arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((m_tot as u32).div_ceil(rpb), 1, 1),
+                    block_dim: (32, wpb, 1),
+                    shared_mem_bytes: smem1,
+                })
+                .unwrap();
+        }
+    }
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&q_r2).unwrap(), &rt.stream.clone_dtoh(&q_r1).unwrap()) <= 1e-4);
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&k_r2).unwrap(), &rt.stream.clone_dtoh(&k_r1).unwrap()) <= 1e-4);
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&v_r2).unwrap(), &rt.stream.clone_dtoh(&v_r1).unwrap()) <= 1e-4);
+
+    // 2. N=1 SwiGLU fine (32,4)+quantize_row_q8_soa vs fused (32,8) -> BIT-EXACT qs & ds.
+    let mg = 512usize;
+    let mgi = mg as i32;
+    let (wg, _) = det_q8_soa(&rt, mg, k, 210);
+    let (wu, _) = det_q8_soa(&rt, mg, k, 211);
+    let mut qs_fused = unsafe { rt.stream.alloc::<i8>(mg).unwrap() };
+    let mut ds_fused = unsafe { rt.stream.alloc::<f16>(mg / 32).unwrap() };
+    let mut qs_fine = unsafe { rt.stream.alloc::<i8>(mg).unwrap() };
+    let mut ds_fine = unsafe { rt.stream.alloc::<f16>(mg / 32).unwrap() };
+    let mut qs_fine_l2 = unsafe { rt.stream.alloc::<i8>(mg).unwrap() };
+    let mut ds_fine_l2 = unsafe { rt.stream.alloc::<f16>(mg / 32).unwrap() };
+    unsafe {
+        let (wgq, wgd) = (wg.qs_ptr(&rt.stream), wg.ds_ptr(&rt.stream));
+        let (wuq, wud) = (wu.qs_ptr(&rt.stream), wu.ds_ptr(&rt.stream));
+        rt.stream
+            .launch_builder(&rt.kernels.gemv_q8_0_soa_glu_q8_soa_n1)
+            .arg(&wgq).arg(&wgd).arg(&wuq).arg(&wud)
+            .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+            .arg(&mut qs_fused).arg(&mut ds_fused)
+            .arg(&mgi).arg(&ki)
+            .launch(LaunchConfig {
+                grid_dim: ((mg / 32) as u32, 1, 1),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: smem1,
+            })
+            .unwrap();
+        let (glu_ptr, _gg) = rt.glu_f32_scratch.device_ptr(&rt.stream);
+        let one_i = 1i32;
+        for (f, q_out, d_out) in [
+            (&rt.kernels.gemv_q8_0_soa_glu_f32_n1, &mut qs_fine, &mut ds_fine),
+            (&rt.kernels.gemv_q8_0_soa_glu_f32_n1_l2, &mut qs_fine_l2, &mut ds_fine_l2),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wgq).arg(&wgd).arg(&wuq).arg(&wud)
+                .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+                .arg(&glu_ptr).arg(&mgi).arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((mg as u32).div_ceil(4), 1, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: smem1,
+                })
+                .unwrap();
+            rt.stream
+                .launch_builder(&rt.kernels.quantize_row_q8_soa)
+                .arg(&glu_ptr).arg(q_out).arg(d_out).arg(&mgi).arg(&one_i)
+                .launch(LaunchConfig {
+                    grid_dim: (((mg / 32) as u32).div_ceil(4), 1, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+    }
+    let hqf = rt.stream.clone_dtoh(&qs_fused).unwrap();
+    let hdf: Vec<u16> = rt.stream.clone_dtoh(&ds_fused).unwrap().into_iter().map(f16::to_bits).collect();
+    assert_eq!(hqf, rt.stream.clone_dtoh(&qs_fine).unwrap(), "glu n1 fine qs mismatch");
+    assert_eq!(hdf, rt.stream.clone_dtoh(&ds_fine).unwrap().into_iter().map(f16::to_bits).collect::<Vec<_>>(), "glu n1 fine ds mismatch");
+    assert_eq!(hqf, rt.stream.clone_dtoh(&qs_fine_l2).unwrap(), "glu n1 fine_l2 qs mismatch");
+    assert_eq!(hdf, rt.stream.clone_dtoh(&ds_fine_l2).unwrap().into_iter().map(f16::to_bits).collect::<Vec<_>>(), "glu n1 fine_l2 ds mismatch");
+
+    // 3. N=2 dynamic-smem GEMV (_cs vs _l2) + 256T fused SwiGLU vs fine (32,4)+quantize_row_q8_soa.
+    let x2_h = det_vec_f32(2 * k, 1.0, 0.0, 220);
+    let x2_d = rt.upload_f32(&x2_h).unwrap();
+    let smem2 = (2 * (k + (k >> 3))) as u32;
+    ops::quantize_into_scratch(&mut rt, &x2_d, k, 2).unwrap();
+
+    let mut y2_cs = unsafe { rt.stream.alloc::<f32>(2 * mq).unwrap() };
+    let mut y2_l2 = unsafe { rt.stream.alloc::<f32>(2 * mq).unwrap() };
+    let mut q2_cs = unsafe { rt.stream.alloc::<f32>(2 * mq).unwrap() };
+    let mut k2_cs = unsafe { rt.stream.alloc::<f32>(2 * mk).unwrap() };
+    let mut v2_cs = unsafe { rt.stream.alloc::<f32>(2 * mv).unwrap() };
+    let mut q2_l2 = unsafe { rt.stream.alloc::<f32>(2 * mq).unwrap() };
+    let mut k2_l2 = unsafe { rt.stream.alloc::<f32>(2 * mk).unwrap() };
+    let mut v2_l2 = unsafe { rt.stream.alloc::<f32>(2 * mv).unwrap() };
+    unsafe {
+        let (wqq, wqd) = (wq.qs_ptr(&rt.stream), wq.ds_ptr(&rt.stream));
+        let (wkq, wkd) = (wk.qs_ptr(&rt.stream), wk.ds_ptr(&rt.stream));
+        let (wvq, wvd) = (wv.qs_ptr(&rt.stream), wv.ds_ptr(&rt.stream));
+        for (f, out, wpb) in [
+            (&rt.kernels.gemv_q8_0_soa_n2, &mut y2_cs, 8u32),
+            (&rt.kernels.gemv_q8_0_soa_n2_l2, &mut y2_l2, 4u32),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wqq).arg(&wqd).arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+                .arg(&b_d).arg(out).arg(&mqi).arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((mq as u32).div_ceil(wpb), 1, 1),
+                    block_dim: (32, wpb, 1),
+                    shared_mem_bytes: smem2,
+                })
+                .unwrap();
+        }
+        for (f, qd, kd, vd, wpb) in [
+            (&rt.kernels.gemv_q8_0_soa_qkv_n2, &mut q2_cs, &mut k2_cs, &mut v2_cs, 8u32),
+            (&rt.kernels.gemv_q8_0_soa_qkv_n2_l2, &mut q2_l2, &mut k2_l2, &mut v2_l2, 4u32),
+        ] {
+            rt.stream
+                .launch_builder(f)
+                .arg(&wqq).arg(&wqd).arg(&wkq).arg(&wkd).arg(&wvq).arg(&wvd)
+                .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+                .arg(qd).arg(kd).arg(vd)
+                .arg(&mqi).arg(&mki).arg(&mvi).arg(&ki)
+                .launch(LaunchConfig {
+                    grid_dim: ((m_tot as u32).div_ceil(wpb), 1, 1),
+                    block_dim: (32, wpb, 1),
+                    shared_mem_bytes: smem2,
+                })
+                .unwrap();
+        }
+    }
+    let hy2_cs = rt.stream.clone_dtoh(&y2_cs).unwrap();
+    let hy2_l2 = rt.stream.clone_dtoh(&y2_l2).unwrap();
+    assert!(max_abs_diff(&hy2_cs, &hy2_l2) <= 1e-4, "n2 cs vs l2 mismatch");
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&q2_cs).unwrap(), &rt.stream.clone_dtoh(&q2_l2).unwrap()) <= 1e-4);
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&k2_cs).unwrap(), &rt.stream.clone_dtoh(&k2_l2).unwrap()) <= 1e-4);
+    assert!(max_abs_diff(&rt.stream.clone_dtoh(&v2_cs).unwrap(), &rt.stream.clone_dtoh(&v2_l2).unwrap()) <= 1e-4);
+
+    // Check n2 against CPU Q8_0 reference
+    let mut x2_q = quantize_q8_32_cpu(&x2_h[..k]);
+    x2_q.extend_from_slice(&quantize_q8_32_cpu(&x2_h[k..]));
+    let (_, wq_f) = det_q8_soa(&rt, mq, k, 201);
+    for t in 0..2 {
+        for r in 0..mq {
+            let mut s = b_h[r];
+            for c in 0..k {
+                s += wq_f[r * k + c] * x2_q[t * k + c];
+            }
+            assert!((hy2_cs[t * mq + r] - s).abs() <= 1e-2);
+        }
+    }
+
+    // SwiGLU N=2 fused 256T vs fine (32,4)+quantize_row_q8_soa -> BIT-EXACT.
+    let mut qs2_fused = unsafe { rt.stream.alloc::<i8>(2 * mg).unwrap() };
+    let mut ds2_fused = unsafe { rt.stream.alloc::<f16>(2 * (mg / 32)).unwrap() };
+    let mut qs2_fine = unsafe { rt.stream.alloc::<i8>(2 * mg).unwrap() };
+    let mut ds2_fine = unsafe { rt.stream.alloc::<f16>(2 * (mg / 32)).unwrap() };
+    unsafe {
+        let (wgq, wgd) = (wg.qs_ptr(&rt.stream), wg.ds_ptr(&rt.stream));
+        let (wuq, wud) = (wu.qs_ptr(&rt.stream), wu.ds_ptr(&rt.stream));
+        rt.stream
+            .launch_builder(&rt.kernels.gemv_q8_0_soa_glu_q8_soa_n2_l2)
+            .arg(&wgq).arg(&wgd).arg(&wuq).arg(&wud)
+            .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+            .arg(&mut qs2_fused).arg(&mut ds2_fused)
+            .arg(&mgi).arg(&ki)
+            .launch(LaunchConfig {
+                grid_dim: ((mg / 32) as u32, 1, 1),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: smem2,
+            })
+            .unwrap();
+        let (glu_ptr, _gg) = rt.glu_f32_scratch.device_ptr(&rt.stream);
+        let two_i = 2i32;
+        rt.stream
+            .launch_builder(&rt.kernels.gemv_q8_0_soa_glu_f32_n2_l2)
+            .arg(&wgq).arg(&wgd).arg(&wuq).arg(&wud)
+            .arg(&rt.q8_1_qs).arg(&rt.q8_1_ds)
+            .arg(&glu_ptr).arg(&mgi).arg(&ki)
+            .launch(LaunchConfig {
+                grid_dim: ((mg as u32).div_ceil(4), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: smem2,
+            })
+            .unwrap();
+        rt.stream
+            .launch_builder(&rt.kernels.quantize_row_q8_soa)
+            .arg(&glu_ptr).arg(&mut qs2_fine).arg(&mut ds2_fine).arg(&mgi).arg(&two_i)
+            .launch(LaunchConfig {
+                grid_dim: (((2 * (mg / 32)) as u32).div_ceil(4), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+    }
+    assert_eq!(rt.stream.clone_dtoh(&qs2_fused).unwrap(), rt.stream.clone_dtoh(&qs2_fine).unwrap(), "glu n2 qs mismatch");
+    assert_eq!(
+        rt.stream.clone_dtoh(&ds2_fused).unwrap().into_iter().map(f16::to_bits).collect::<Vec<_>>(),
+        rt.stream.clone_dtoh(&ds2_fine).unwrap().into_iter().map(f16::to_bits).collect::<Vec<_>>(),
+        "glu n2 ds mismatch"
+    );
+
+    // 4. Arena upload + L2 persisting window + CUDA Graph capture & replay + reset.
+    let (ar_m, ar_k) = (256usize, 1024usize);
+    let nb = ar_k / 32;
+    let mut raw_q8_0 = vec![0u8; ar_m * nb * 34];
+    for i in 0..(ar_m * nb) {
+        let d_bits = f16::from_f32(0.01).to_bits().to_le_bytes();
+        raw_q8_0[i * 34] = d_bits[0];
+        raw_q8_0[i * 34 + 1] = d_bits[1];
+        for j in 0..32 {
+            raw_q8_0[i * 34 + 2 + j] = (((i * 7 + j * 13) % 63) as i32 - 31) as i8 as u8;
+        }
+    }
+    let w_std = rt.upload_q8_0_as_soa(&raw_q8_0, ar_m, ar_k).unwrap();
+    let (qb, db) = Q8SoaMatrix::aligned_soa_bytes(ar_m, ar_k);
+    let arena_len = qb + db;
+    let arena = rt.stream.alloc_zeros::<u8>(arena_len).unwrap();
+    let arena_base = {
+        let (p, _ga) = arena.device_ptr(&rt.stream);
+        p
+    };
+    let mut off = 0usize;
+    let w_arena = rt
+        .upload_q8_0_as_soa_into_arena(&raw_q8_0, ar_m, ar_k, arena_base, &mut off, arena_len)
+        .unwrap();
+    assert!(w_arena.l2_cached && w_arena.arena_ptrs.is_some());
+
+    let persisted = rt.configure_l2_persisting_window(arena_base, arena_len);
+    eprintln!(
+        "[L2Persist] sm={} L2={} KiB max_persist={} KiB max_win={} KiB arena={} KiB persisted={} KiB",
+        rt.sm_count,
+        rt.l2_cache_bytes / 1024,
+        rt.max_persisting_l2_bytes / 1024,
+        rt.max_access_policy_window_bytes / 1024,
+        arena_len / 1024,
+        persisted / 1024,
+    );
+
+    ops::quantize_into_scratch(&mut rt, &x1_d, ar_k, 1).unwrap();
+    let mut y_std = unsafe { rt.stream.alloc::<f32>(ar_m).unwrap() };
+    let mut y_graph = unsafe { rt.stream.alloc::<f32>(ar_m).unwrap() };
+    ops::gemv_q8_soa_from_q8_1(&rt, &w_std, None, &mut y_std, 1).unwrap();
+    rt.stream
+        .begin_capture(cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .unwrap();
+    ops::gemv_q8_soa_from_q8_1(&rt, &w_arena, None, &mut y_graph, 1).unwrap();
+    let graph = rt
+        .stream
+        .end_capture(cuda_sys::CUgraphInstantiate_flags(0))
+        .unwrap()
+        .expect("graph captured");
+    graph.upload().unwrap();
+    graph.launch().unwrap();
+
+    let h_std: Vec<u32> = rt.stream.clone_dtoh(&y_std).unwrap().into_iter().map(f32::to_bits).collect();
+    let h_graph: Vec<u32> = rt.stream.clone_dtoh(&y_graph).unwrap().into_iter().map(f32::to_bits).collect();
+    assert_eq!(h_std, h_graph, "arena + L2 persist + CUDA Graph mismatch");
+    rt.reset_l2_persisting_window();
 }

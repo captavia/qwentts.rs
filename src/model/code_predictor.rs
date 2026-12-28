@@ -1,10 +1,11 @@
 use crate::cuda::ops;
-use crate::cuda::{CudaRuntime, Q8SoaMatrix};
+use crate::cuda::{reset_l2_persisting_window_raw, CudaRuntime, Q8SoaMatrix};
 use crate::gguf::GgufFile;
 use crate::philox::philox_uniform_one;
 use anyhow::Result;
-use cudarc::driver::{sys as cuda_sys, CudaGraph, CudaSlice, DevicePtr};
+use cudarc::driver::{sys as cuda_sys, CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
+use std::sync::Arc;
 
 pub struct CodePredLayer {
     pub attn_norm: CudaSlice<f32>,
@@ -39,6 +40,12 @@ pub struct CodePredictorModel {
     pub codec_embds: Vec<Q8SoaMatrix>,
     pub lm_heads: Vec<Q8SoaMatrix>,
     pub layers: Vec<CodePredLayer>,
+
+    // Contiguous L2-pinned weight arena (for desktop GPUs with large L2 caches).
+    pub l2_arena: Option<CudaSlice<u8>>,
+    pub l2_pinned_bytes: usize,
+    pub l2_persisted_bytes: usize,
+    l2_cleanup_ctx: Option<(Arc<CudaContext>, Arc<CudaStream>)>,
 
     // Local F16 KV cache per layer: [n_head_kv, max_seq_len, head_dim]
     pub k_cache: Vec<CudaSlice<f16>>,
@@ -112,6 +119,60 @@ impl CodePredictorModel {
             lm_heads.push(rt.load_linear_q8(gf, &format!("code_pred.lm_head.{g}.weight"))?);
         }
 
+        let tensor_soa_bytes = |name: &str| -> Result<usize> {
+            let info = gf.tensor_info(name)?;
+            let (qb, db) = Q8SoaMatrix::aligned_soa_bytes(info.dims[1], info.dims[0]);
+            Ok(qb + db)
+        };
+
+        let mut remaining_budget = rt.code_pred_l2_pin_budget();
+        let mut pin_plan = Vec::with_capacity(num_layers);
+        let mut total_pinned_bytes = 0usize;
+        for l in 0..num_layers {
+            let p = format!("code_pred.blk.{l}");
+            let qkv_bytes = tensor_soa_bytes(&format!("{p}.attn_q.weight"))?
+                + tensor_soa_bytes(&format!("{p}.attn_k.weight"))?
+                + tensor_soa_bytes(&format!("{p}.attn_v.weight"))?;
+            let o_bytes = tensor_soa_bytes(&format!("{p}.attn_output.weight"))?;
+            let glu_bytes = tensor_soa_bytes(&format!("{p}.ffn_gate.weight"))?
+                + tensor_soa_bytes(&format!("{p}.ffn_up.weight"))?;
+            let down_bytes = tensor_soa_bytes(&format!("{p}.ffn_down.weight"))?;
+
+            let pin_qkv = qkv_bytes <= remaining_budget;
+            if pin_qkv {
+                remaining_budget -= qkv_bytes;
+                total_pinned_bytes += qkv_bytes;
+            }
+            let pin_o = o_bytes <= remaining_budget;
+            if pin_o {
+                remaining_budget -= o_bytes;
+                total_pinned_bytes += o_bytes;
+            }
+            let pin_glu = glu_bytes <= remaining_budget;
+            if pin_glu {
+                remaining_budget -= glu_bytes;
+                total_pinned_bytes += glu_bytes;
+            }
+            let pin_down = down_bytes <= remaining_budget;
+            if pin_down {
+                remaining_budget -= down_bytes;
+                total_pinned_bytes += down_bytes;
+            }
+            pin_plan.push((pin_qkv, pin_o, pin_glu, pin_down));
+        }
+
+        let (l2_arena, arena_base) = if total_pinned_bytes > 0 {
+            let arena = rt.stream.alloc_zeros::<u8>(total_pinned_bytes)?;
+            let ptr = {
+                let (p, _g) = arena.device_ptr(&rt.stream);
+                p
+            };
+            (Some(arena), ptr)
+        } else {
+            (None, 0)
+        };
+        let mut arena_off = 0usize;
+
         let mut layers = Vec::with_capacity(num_layers);
         let mut k_cache = Vec::with_capacity(num_layers);
         let mut v_cache = Vec::with_capacity(num_layers);
@@ -119,22 +180,41 @@ impl CodePredictorModel {
 
         for l in 0..num_layers {
             let p = format!("code_pred.blk.{l}");
+            let (pin_qkv, pin_o, pin_glu, pin_down) = pin_plan[l];
+            let load_w = |name: &str, pin: bool, off: &mut usize| -> Result<Q8SoaMatrix> {
+                if pin {
+                    rt.load_linear_q8_into_arena(gf, name, arena_base, off, total_pinned_bytes)
+                } else {
+                    rt.load_linear_q8(gf, name)
+                }
+            };
             layers.push(CodePredLayer {
                 attn_norm: rt.upload_gguf_f32(gf, &format!("{p}.attn_norm.weight"))?,
-                attn_q: rt.load_linear_q8(gf, &format!("{p}.attn_q.weight"))?,
-                attn_k: rt.load_linear_q8(gf, &format!("{p}.attn_k.weight"))?,
-                attn_v: rt.load_linear_q8(gf, &format!("{p}.attn_v.weight"))?,
-                attn_output: rt.load_linear_q8(gf, &format!("{p}.attn_output.weight"))?,
+                attn_q: load_w(&format!("{p}.attn_q.weight"), pin_qkv, &mut arena_off)?,
+                attn_k: load_w(&format!("{p}.attn_k.weight"), pin_qkv, &mut arena_off)?,
+                attn_v: load_w(&format!("{p}.attn_v.weight"), pin_qkv, &mut arena_off)?,
+                attn_output: load_w(&format!("{p}.attn_output.weight"), pin_o, &mut arena_off)?,
                 attn_q_norm: rt.upload_gguf_f32(gf, &format!("{p}.attn_q_norm.weight"))?,
                 attn_k_norm: rt.upload_gguf_f32(gf, &format!("{p}.attn_k_norm.weight"))?,
                 ffn_norm: rt.upload_gguf_f32(gf, &format!("{p}.ffn_norm.weight"))?,
-                ffn_gate: rt.load_linear_q8(gf, &format!("{p}.ffn_gate.weight"))?,
-                ffn_up: rt.load_linear_q8(gf, &format!("{p}.ffn_up.weight"))?,
-                ffn_down: rt.load_linear_q8(gf, &format!("{p}.ffn_down.weight"))?,
+                ffn_gate: load_w(&format!("{p}.ffn_gate.weight"), pin_glu, &mut arena_off)?,
+                ffn_up: load_w(&format!("{p}.ffn_up.weight"), pin_glu, &mut arena_off)?,
+                ffn_down: load_w(&format!("{p}.ffn_down.weight"), pin_down, &mut arena_off)?,
             });
             k_cache.push(rt.stream.alloc_zeros::<f16>(kv_elems)?);
             v_cache.push(rt.stream.alloc_zeros::<f16>(kv_elems)?);
         }
+
+        let l2_persisted_bytes = if total_pinned_bytes > 0 {
+            rt.configure_l2_persisting_window(arena_base, total_pinned_bytes)
+        } else {
+            0
+        };
+        let l2_cleanup_ctx = if l2_persisted_bytes > 0 {
+            Some((Arc::clone(&rt.ctx), Arc::clone(&rt.stream)))
+        } else {
+            None
+        };
 
         let q_dim = n_head_q * head_dim;
         let kv_dim = n_head_kv * head_dim;
@@ -170,6 +250,10 @@ impl CodePredictorModel {
             codec_embds,
             lm_heads,
             layers,
+            l2_arena,
+            l2_pinned_bytes: total_pinned_bytes,
+            l2_persisted_bytes,
+            l2_cleanup_ctx,
             k_cache,
             v_cache,
             d_codes: rt.stream.alloc_zeros::<i32>(num_code_groups)?,
@@ -634,5 +718,15 @@ impl CodePredictorModel {
         let mut codes = [0i32; 16];
         codes[..out_vec.len()].copy_from_slice(&out_vec);
         Ok(codes)
+    }
+}
+
+impl Drop for CodePredictorModel {
+    fn drop(&mut self) {
+        if self.l2_persisted_bytes > 0 {
+            if let Some((ctx, stream)) = self.l2_cleanup_ctx.take() {
+                reset_l2_persisting_window_raw(&ctx, &stream);
+            }
+        }
     }
 }

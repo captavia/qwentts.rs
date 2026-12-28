@@ -1193,12 +1193,12 @@ mod tests {
                 }
             }
         }
-        Q8SoaMatrix {
-            qs: rt.stream.clone_htod(&qs).unwrap(),
-            ds: rt.stream.clone_htod(&ds).unwrap(),
+        Q8SoaMatrix::new(
+            rt.stream.clone_htod(&qs).unwrap(),
+            rt.stream.clone_htod(&ds).unwrap(),
             nrows,
             ncols,
-        }
+        )
     }
 
     fn det_f16(rt: &CudaRuntime, n: usize, scale: f32, seed: u32) -> CudaSlice<f16> {
