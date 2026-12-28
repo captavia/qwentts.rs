@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use half::{bf16, f16};
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
@@ -516,4 +516,101 @@ pub fn dequant_slice_to_f32(dtype: GgmlType, src: &[u8], dst: &mut [f32]) -> Res
         }
     }
     Ok(())
+}
+
+/// Compact CPU-side tables retained after dropping the full talker GGUF mmap.
+/// Maps only `talker.text_embd.weight` via a page-aligned sub-range mmap and copies
+/// `talker.codec_embd.weight` (~3 MB) so all ~700+ MB of transformer pages can be unmapped.
+pub struct TalkerCpuTables {
+    text_mmap: Mmap,
+    text_rel_offset: usize,
+    text_ne0: usize,
+    text_nrows: usize,
+    text_dtype: GgmlType,
+    codec_bytes: Vec<u8>,
+    codec_ne0: usize,
+    codec_nrows: usize,
+    codec_dtype: GgmlType,
+}
+
+impl TalkerCpuTables {
+    pub fn from_gguf(path: impl AsRef<Path>, gf: &GgufFile) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path)
+            .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+
+        let ti = gf.tensor_info("talker.text_embd.weight")?;
+        let text_ne0 = ti.dims[0];
+        let text_nrows = ti.dims.get(1).copied().unwrap_or(1);
+        let text_dtype = ti.dtype;
+        let abs_start = gf.data_offset + ti.offset;
+        // 64 KiB alignment is safe across 4 KiB, 16 KiB, and 64 KiB OS page sizes.
+        const PAGE_ALIGN: usize = 65_536;
+        let aligned_start = abs_start & !(PAGE_ALIGN - 1);
+        let text_rel_offset = abs_start - aligned_start;
+        let mapped_len = text_rel_offset + ti.nbytes;
+        let text_mmap = unsafe {
+            MmapOptions::new()
+                .offset(aligned_start as u64)
+                .len(mapped_len)
+                .map(&file)
+                .with_context(|| format!("failed to sub-mmap text_embd in {}", path.display()))?
+        };
+
+        let ci = gf.tensor_info("talker.codec_embd.weight")?;
+        let codec_ne0 = ci.dims[0];
+        let codec_nrows = ci.dims.get(1).copied().unwrap_or(1);
+        let codec_dtype = ci.dtype;
+        let codec_bytes = gf.tensor_bytes("talker.codec_embd.weight")?.to_vec();
+
+        Ok(Self {
+            text_mmap,
+            text_rel_offset,
+            text_ne0,
+            text_nrows,
+            text_dtype,
+            codec_bytes,
+            codec_ne0,
+            codec_nrows,
+            codec_dtype,
+        })
+    }
+
+    pub fn dequant_text_row(&self, row_idx: usize, dst: &mut [f32]) -> Result<()> {
+        if dst.len() != self.text_ne0 {
+            bail!(
+                "dequant_text_row: dst len {} != ne0 {}",
+                dst.len(),
+                self.text_ne0
+            );
+        }
+        if row_idx >= self.text_nrows {
+            bail!(
+                "dequant_text_row: row {row_idx} >= nrows {}",
+                self.text_nrows
+            );
+        }
+        let rb = self.text_dtype.row_bytes(self.text_ne0)?;
+        let start = self.text_rel_offset + row_idx * rb;
+        dequant_slice_to_f32(self.text_dtype, &self.text_mmap[start..start + rb], dst)
+    }
+
+    pub fn dequant_codec_row(&self, row_idx: usize, dst: &mut [f32]) -> Result<()> {
+        if dst.len() != self.codec_ne0 {
+            bail!(
+                "dequant_codec_row: dst len {} != ne0 {}",
+                dst.len(),
+                self.codec_ne0
+            );
+        }
+        if row_idx >= self.codec_nrows {
+            bail!(
+                "dequant_codec_row: row {row_idx} >= nrows {}",
+                self.codec_nrows
+            );
+        }
+        let rb = self.codec_dtype.row_bytes(self.codec_ne0)?;
+        let start = row_idx * rb;
+        dequant_slice_to_f32(self.codec_dtype, &self.codec_bytes[start..start + rb], dst)
+    }
 }

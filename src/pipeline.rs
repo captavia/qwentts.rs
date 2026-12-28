@@ -1,11 +1,10 @@
 use crate::bpe::BpeTokenizer;
 use crate::cuda::CudaRuntime;
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, TalkerCpuTables};
 use crate::model::code_predictor::CodePredictorModel;
 use crate::model::codec_decoder::{CodecDecoder, TOKENIZER_SAMPLE_RATE};
 use crate::model::talker::TalkerModel;
 use crate::prompt::build_prompt;
-use crate::sampling::{apply_suppress, sample_top_k_p};
 use anyhow::{bail, Result};
 use std::fs;
 use std::io::Write;
@@ -99,7 +98,7 @@ pub struct SynthesizeResult {
 
 pub struct TtsEngine {
     rt: CudaRuntime,
-    talker_gf: GgufFile,
+    talker_tables: TalkerCpuTables,
     tok: BpeTokenizer,
     quiet: bool,
     pub talker: TalkerModel,
@@ -130,9 +129,13 @@ impl TtsEngine {
         let mut rt = rt;
         talker.register_cp_embeddings(&rt, &code_predictor.codec_embds)?;
         talker.warm_prompt_cache(&mut rt, &talker_gf)?;
+        // Keep only a sub-range mmap for text_embd + codec_embd bytes; drop full ~700+ MB mmap.
+        let talker_tables = TalkerCpuTables::from_gguf(&cfg.talker_model, &talker_gf)?;
+        drop(talker_gf);
 
         let codec_gf = GgufFile::open(&cfg.codec_model)?;
         let codec_decoder = CodecDecoder::load(&rt, &codec_gf)?;
+        drop(codec_gf);
 
         if !cfg.quiet {
             eprintln!(
@@ -148,7 +151,7 @@ impl TtsEngine {
 
         Ok(Self {
             rt,
-            talker_gf,
+            talker_tables,
             tok,
             quiet: cfg.quiet,
             talker,
@@ -232,8 +235,8 @@ impl TtsEngine {
         let t_build = Instant::now();
         let prompt = build_prompt(
             &mut self.rt,
-            &self.talker_gf,
-            &self.talker,
+            &self.talker_tables,
+            &mut self.talker,
             &self.code_predictor.codec_embds,
             &self.tok,
             &req.text,
@@ -276,14 +279,14 @@ impl TtsEngine {
             write_f32_bin(&dump_dir.join("input_embed.bin"), &prompt.input_embed)?;
         }
 
-        // Prefill
+        // Prefill (logits stay on device — zero D2H stall before sampling)
         let t_prefill = Instant::now();
-        let mut logits = self
-            .talker
-            .prefill(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
+        self.talker
+            .prefill_device(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
         stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(ref dump_dir) = req.dump_dir {
+            let logits = self.rt.stream.clone_dtoh(&self.talker.d_logits)?;
             write_f32_bin(&dump_dir.join("logits_prefill.bin"), &logits)?;
         }
 
@@ -302,31 +305,46 @@ impl TtsEngine {
             0.0
         };
         let vocab = self.talker.vocab_size;
-        let hidden = self.talker.hidden_size;
         let eos_id = self.talker.codec_specials.eos_id;
         let num_groups = self.talker.num_code_groups;
 
+        self.talker.prepare_decode_utterance(
+            &self.rt,
+            &prompt.trailing_text_hidden,
+            prompt.t_trailing,
+            &prompt.tts_pad_embed,
+        )?;
+        self.code_predictor.prepare_utterance(
+            &self.rt,
+            sp.seed,
+            talker_temp,
+            sp.top_k,
+            sp.top_p,
+            sp.repetition_penalty,
+            subtk_temp,
+            sp.subtalker_top_k,
+            sp.subtalker_top_p,
+            vocab,
+        )?;
+
         let mut all_codes: Vec<[i32; 16]> = Vec::with_capacity(sp.max_new_tokens);
-        let mut history: Vec<i32> = Vec::with_capacity(sp.max_new_tokens);
-        let mut subseq_counter: u64 = 0;
 
         for step in 0..sp.max_new_tokens {
-            apply_suppress(&mut logits, vocab - 1024, vocab, eos_id);
-            let (c0, u0) = sample_top_k_p(
-                &mut logits,
-                talker_temp,
-                sp.top_k,
-                sp.top_p,
-                sp.repetition_penalty,
-                &history,
-                sp.seed,
-                subseq_counter,
-            );
-            let subseq_base = subseq_counter;
-            subseq_counter += 1;
+            let t_cp = Instant::now();
+            let codes = self.code_predictor.sample_c0_and_predict_frame(
+                &mut self.rt,
+                &self.talker.d_logits,
+                &self.talker.hidden_bridge,
+                &self.talker.d_step,
+                &self.talker.codec_embd,
+                vocab,
+                eos_id,
+            )?;
+            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
+            let c0 = codes[0];
 
             if !self.quiet && step < 4 {
-                eprintln!("[Sample] step={step} c0={c0} u={u0:.8} subseq={subseq_base}");
+                eprintln!("[Sample] step={step} c0={c0} subseq={}", step * 16);
             }
             if c0 == eos_id {
                 if !self.quiet {
@@ -335,23 +353,17 @@ impl TtsEngine {
                 break;
             }
 
-            let t_cp = Instant::now();
-            let codes = self.code_predictor.predict_frame(
-                &mut self.rt,
-                &self.talker.hidden_bridge,
-                &self.talker.codec_embd,
-                c0,
-                subtk_temp,
-                sp.subtalker_top_k,
-                sp.subtalker_top_p,
-                sp.seed,
-                subseq_base,
-            )?;
-            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
-            subseq_counter += (num_groups - 1) as u64;
+            if step + 1 < sp.max_new_tokens {
+                let t_tk = Instant::now();
+                self.talker.launch_decode_step_async(
+                    &mut self.rt,
+                    &self.code_predictor.d_codes,
+                    &self.code_predictor.codec_embds,
+                )?;
+                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+            }
 
             all_codes.push(codes);
-            history.push(c0);
 
             if let Some(cb) = on_event.as_deref_mut() {
                 cb(SynthesizeEvent::FrameGenerated {
@@ -359,22 +371,6 @@ impl TtsEngine {
                     c0,
                     elapsed_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 });
-            }
-
-            if step + 1 < sp.max_new_tokens {
-                let overlay = if step < prompt.t_trailing {
-                    &prompt.trailing_text_hidden[step * hidden..(step + 1) * hidden]
-                } else {
-                    &prompt.tts_pad_embed
-                };
-                let t_tk = Instant::now();
-                logits = self.talker.decode_step(
-                    &mut self.rt,
-                    &codes,
-                    &self.code_predictor.codec_embds,
-                    overlay,
-                )?;
-                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
@@ -495,8 +491,8 @@ impl TtsEngine {
         let t_build = Instant::now();
         let prompt = build_prompt(
             &mut self.rt,
-            &self.talker_gf,
-            &self.talker,
+            &self.talker_tables,
+            &mut self.talker,
             &self.code_predictor.codec_embds,
             &self.tok,
             &req.text,
@@ -510,9 +506,8 @@ impl TtsEngine {
         stats.prompt_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
         let t_prefill = Instant::now();
-        let mut logits = self
-            .talker
-            .prefill(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
+        self.talker
+            .prefill_device(&mut self.rt, &prompt.input_embed, prompt.t_ctx)?;
         stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let sp = &req.sampling;
@@ -523,56 +518,68 @@ impl TtsEngine {
             0.0
         };
         let vocab = self.talker.vocab_size;
-        let hidden = self.talker.hidden_size;
         let eos_id = self.talker.codec_specials.eos_id;
-        let num_groups = self.talker.num_code_groups;
+
+        self.talker.prepare_decode_utterance(
+            &self.rt,
+            &prompt.trailing_text_hidden,
+            prompt.t_trailing,
+            &prompt.tts_pad_embed,
+        )?;
+        self.code_predictor.prepare_utterance(
+            &self.rt,
+            sp.seed,
+            talker_temp,
+            sp.top_k,
+            sp.top_p,
+            sp.repetition_penalty,
+            subtk_temp,
+            sp.subtalker_top_k,
+            sp.subtalker_top_p,
+            vocab,
+        )?;
 
         let mut pending_frames: Vec<[i32; 16]> = Vec::with_capacity(chunk_frames);
-        let mut history: Vec<i32> = Vec::with_capacity(sp.max_new_tokens);
-        let mut subseq_counter: u64 = 0;
         let mut codec_primed = false;
         let mut cancelled = false;
         let mut total_samples = 0usize;
 
         for step in 0..sp.max_new_tokens {
-            apply_suppress(&mut logits, vocab - 1024, vocab, eos_id);
-            let (c0, _u0) = sample_top_k_p(
-                &mut logits,
-                talker_temp,
-                sp.top_k,
-                sp.top_p,
-                sp.repetition_penalty,
-                &history,
-                sp.seed,
-                subseq_counter,
-            );
-            let subseq_base = subseq_counter;
-            subseq_counter += 1;
+            let t_cp = Instant::now();
+            let codes = self.code_predictor.sample_c0_and_predict_frame(
+                &mut self.rt,
+                &self.talker.d_logits,
+                &self.talker.hidden_bridge,
+                &self.talker.d_step,
+                &self.talker.codec_embd,
+                vocab,
+                eos_id,
+            )?;
+            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
 
-            if c0 == eos_id {
+            if codes[0] == eos_id {
                 break;
             }
 
-            let t_cp = Instant::now();
-            let codes = self.code_predictor.predict_frame(
-                &mut self.rt,
-                &self.talker.hidden_bridge,
-                &self.talker.codec_embd,
-                c0,
-                subtk_temp,
-                sp.subtalker_top_k,
-                sp.subtalker_top_p,
-                sp.seed,
-                subseq_base,
-            )?;
-            stats.code_predictor_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
-            subseq_counter += (num_groups - 1) as u64;
+            let need_next_talker = step + 1 < sp.max_new_tokens;
+            let flush_now = pending_frames.len() + 1 >= chunk_frames;
+
+            // Queue next Talker step immediately when not flushing audio so GPU stays overlapped;
+            // when flushing audio, run CodecDecoder after queuing Talker so stream stays pipelined.
+            if need_next_talker && !flush_now {
+                let t_tk = Instant::now();
+                self.talker.launch_decode_step_async(
+                    &mut self.rt,
+                    &self.code_predictor.d_codes,
+                    &self.code_predictor.codec_embds,
+                )?;
+                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+            }
 
             pending_frames.push(codes);
-            history.push(c0);
             stats.n_frames += 1;
 
-            if pending_frames.len() >= chunk_frames {
+            if flush_now {
                 let t_codec = Instant::now();
                 if !codec_primed {
                     self.codec_decoder.begin_stream(&mut self.rt, ref_codes)?;
@@ -588,22 +595,15 @@ impl TtsEngine {
                     cancelled = true;
                     break;
                 }
-            }
-
-            if step + 1 < sp.max_new_tokens {
-                let overlay = if step < prompt.t_trailing {
-                    &prompt.trailing_text_hidden[step * hidden..(step + 1) * hidden]
-                } else {
-                    &prompt.tts_pad_embed
-                };
-                let t_tk = Instant::now();
-                logits = self.talker.decode_step(
-                    &mut self.rt,
-                    &codes,
-                    &self.code_predictor.codec_embds,
-                    overlay,
-                )?;
-                stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+                if need_next_talker {
+                    let t_tk = Instant::now();
+                    self.talker.launch_decode_step_async(
+                        &mut self.rt,
+                        &self.code_predictor.d_codes,
+                        &self.code_predictor.codec_embds,
+                    )?;
+                    stats.talker_decode_ms += t_tk.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
 

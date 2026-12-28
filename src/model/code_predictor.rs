@@ -44,12 +44,20 @@ pub struct CodePredictorModel {
     pub k_cache: Vec<CudaSlice<f16>>,
     pub v_cache: Vec<CudaSlice<f16>>,
 
-    // Fixed device buffers for full 15-step CUDA Graph capture
-    d_codes: CudaSlice<i32>,
+    // Fixed device buffers for zero-H2D single-sync CUDA Graph capture (c0 + c1..c15)
+    pub d_codes: CudaSlice<i32>,
     d_u: CudaSlice<f32>,
+    d_u0: CudaSlice<f32>,
+    d_seed: CudaSlice<u64>,
+    d_talker_params4: CudaSlice<f32>,
     d_params: CudaSlice<f32>,
+    d_seen_mask: CudaSlice<u8>,
     cp_graph: Option<CudaGraph>,
+    cp_predict_graph: Option<CudaGraph>,
     captured_bridge_ptr: u64,
+    captured_predict_bridge_ptr: u64,
+    captured_logits_ptr: u64,
+    captured_step_ptr: u64,
 
     // Precomputed NEOX RoPE tables: [max_seq_len, head_dim / 2]
     d_rope_cos: CudaSlice<f32>,
@@ -166,9 +174,17 @@ impl CodePredictorModel {
             v_cache,
             d_codes: rt.stream.alloc_zeros::<i32>(num_code_groups)?,
             d_u: rt.stream.alloc_zeros::<f32>(num_acoustic)?,
+            d_u0: rt.stream.alloc_zeros::<f32>(1)?,
+            d_seed: rt.stream.alloc_zeros::<u64>(1)?,
+            d_talker_params4: rt.stream.alloc_zeros::<f32>(4)?,
             d_params: rt.stream.alloc_zeros::<f32>(3)?,
+            d_seen_mask: rt.stream.alloc_zeros::<u8>(3072)?,
             cp_graph: None,
+            cp_predict_graph: None,
             captured_bridge_ptr: 0,
+            captured_predict_bridge_ptr: 0,
+            captured_logits_ptr: 0,
+            captured_step_ptr: 0,
             d_rope_cos,
             d_rope_sin,
             d_x2: rt.stream.alloc_zeros::<f32>(2 * hidden_size)?,
@@ -442,6 +458,121 @@ impl CodePredictorModel {
         Ok(())
     }
 
+    /// Upload per-utterance sampling parameters & seed once and clear `d_seen_mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_utterance(
+        &mut self,
+        rt: &CudaRuntime,
+        seed: u64,
+        talker_temp: f32,
+        talker_top_k: usize,
+        talker_top_p: f32,
+        rep_pen: f32,
+        subtk_temp: f32,
+        subtk_top_k: usize,
+        subtk_top_p: f32,
+        talker_vocab: usize,
+    ) -> Result<()> {
+        if self.d_seen_mask.len() < talker_vocab {
+            self.d_seen_mask = rt.stream.alloc_zeros::<u8>(talker_vocab)?;
+            self.cp_graph = None;
+        } else {
+            rt.stream.memset_zeros(&mut self.d_seen_mask)?;
+        }
+        rt.stream.memcpy_htod(&[seed], &mut self.d_seed)?;
+        let t_params = [talker_temp, talker_top_k as f32, talker_top_p, rep_pen];
+        rt.stream.memcpy_htod(&t_params, &mut self.d_talker_params4)?;
+        let s_params = [subtk_temp, subtk_top_k as f32, subtk_top_p];
+        rt.stream.memcpy_htod(&s_params, &mut self.d_params)?;
+        Ok(())
+    }
+
+    /// Zero-H2D single-sync fused frame graph:
+    ///   fill_philox_uniforms_16 -> sample_talker_c0_f32 -> 15-step CodePredictor -> 64B D2H.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_c0_and_predict_frame(
+        &mut self,
+        rt: &mut CudaRuntime,
+        talker_logits: &CudaSlice<f32>,
+        hidden_bridge: &CudaSlice<f32>,
+        step_ptr: &CudaSlice<i32>,
+        talker_codec_embd: &Q8SoaMatrix,
+        talker_vocab: usize,
+        eos_id: i32,
+    ) -> Result<[i32; 16]> {
+        let bridge_ptr = {
+            let (p, _g) = hidden_bridge.device_ptr(&rt.stream);
+            p
+        };
+        let logits_ptr = {
+            let (p, _g) = talker_logits.device_ptr(&rt.stream);
+            p
+        };
+        let s_ptr = {
+            let (p, _g) = step_ptr.device_ptr(&rt.stream);
+            p
+        };
+        if self.cp_graph.is_none()
+            || self.captured_bridge_ptr != bridge_ptr
+            || self.captured_logits_ptr != logits_ptr
+            || self.captured_step_ptr != s_ptr
+        {
+            let max_dim = self
+                .intermediate_size
+                .max(self.n_head_q * self.head_dim)
+                .max(self.hidden_size)
+                .max(self.mtp_proj_w.as_ref().map(|w| w.ncols).unwrap_or(0));
+            rt.ensure_q8_1_scratch(2, max_dim)?;
+            rt.stream
+                .begin_capture(cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let res = (|| -> Result<()> {
+                ops::fill_philox_uniforms_16(
+                    rt,
+                    &self.d_seed,
+                    step_ptr,
+                    &mut self.d_u0,
+                    &mut self.d_u,
+                )?;
+                {
+                    let mut c0_dst = self.d_codes.slice_mut(0..1);
+                    ops::sample_talker_c0_f32(
+                        rt,
+                        talker_logits,
+                        &self.d_u0,
+                        &self.d_talker_params4,
+                        &mut self.d_seen_mask,
+                        &mut c0_dst,
+                        talker_vocab,
+                        talker_vocab - 1024,
+                        eos_id,
+                    )?;
+                }
+                self.record_predict_frame(rt, hidden_bridge, talker_codec_embd)
+            })();
+            let graph = rt
+                .stream
+                .end_capture(cuda_sys::CUgraphInstantiate_flags(0))?;
+            res?;
+            if let Some(ref g) = graph {
+                g.upload()?;
+            }
+            self.cp_graph = graph;
+            self.captured_bridge_ptr = bridge_ptr;
+            self.captured_logits_ptr = logits_ptr;
+            self.captured_step_ptr = s_ptr;
+        }
+
+        self.cp_graph
+            .as_ref()
+            .expect("cp_graph captured")
+            .launch()?;
+
+        let out_vec = rt.stream.clone_dtoh(&self.d_codes)?;
+        let mut codes = [0i32; 16];
+        codes[..out_vec.len()].copy_from_slice(&out_vec);
+        Ok(codes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn predict_frame(
         &mut self,
@@ -473,7 +604,7 @@ impl CodePredictorModel {
             let (p, _g) = hidden_bridge.device_ptr(&rt.stream);
             p
         };
-        if self.cp_graph.is_none() || self.captured_bridge_ptr != bridge_ptr {
+        if self.cp_predict_graph.is_none() || self.captured_predict_bridge_ptr != bridge_ptr {
             let max_dim = self
                 .intermediate_size
                 .max(self.n_head_q * self.head_dim)
@@ -490,13 +621,13 @@ impl CodePredictorModel {
             if let Some(ref g) = graph {
                 g.upload()?;
             }
-            self.cp_graph = graph;
-            self.captured_bridge_ptr = bridge_ptr;
+            self.cp_predict_graph = graph;
+            self.captured_predict_bridge_ptr = bridge_ptr;
         }
 
-        self.cp_graph
+        self.cp_predict_graph
             .as_ref()
-            .expect("cp_graph captured")
+            .expect("cp_predict_graph captured")
             .launch()?;
 
         let out_vec = rt.stream.clone_dtoh(&self.d_codes)?;

@@ -66,7 +66,9 @@ pub struct CudaKernels {
     pub rms_norm_f32: CudaFunction,
     pub qk_norm_rope_neox_f32: CudaFunction,
     pub qk_norm_rope_kv_write_decode_f16: CudaFunction,
+    pub qk_norm_rope_table_kv_write_decode_f16: CudaFunction,
     pub kv_cache_write_f16: CudaFunction,
+    pub kv_cache_realloc_copy_f16: CudaFunction,
     pub gqa_attention_decode_f16kv_ptr: CudaFunction,
     pub gqa_attention_decode_splitk_f16kv_ptr: CudaFunction,
     pub gqa_attention_decode_splitk_reduce: CudaFunction,
@@ -78,6 +80,8 @@ pub struct CudaKernels {
     pub gqa_grouped_to_attn_f32: CudaFunction,
     pub causal_sliding_attention_f32: CudaFunction,
     pub causal_sliding_attention_f32_hist: CudaFunction,
+    pub rope_neox_kv_ring_write_f16: CudaFunction,
+    pub causal_sliding_attention_f16_ring: CudaFunction,
     pub swiglu_f32: CudaFunction,
     pub silu_inplace_f32: CudaFunction,
     pub add_f32: CudaFunction,
@@ -87,14 +91,21 @@ pub struct CudaKernels {
     pub embed_gather_q8_0_soa: CudaFunction,
     pub embed_gather_q8_0_soa_indirect: CudaFunction,
     pub compose_talker_embed_16: CudaFunction,
+    pub compose_talker_embed_16_indexed: CudaFunction,
+    pub advance_decode_counters: CudaFunction,
+    pub fill_philox_uniforms_16: CudaFunction,
+    pub sample_talker_c0_f32: CudaFunction,
     pub sum_ref_codes_batch: CudaFunction,
     pub transpose_2d_f32: CudaFunction,
+    pub transpose_add_scaled_ct_f32: CudaFunction,
     pub sample_top_kp_f32_v2048: CudaFunction,
 
     pub im2col_1d_causal_f16: CudaFunction,
     pub im2col_1d_causal_hist_f16: CudaFunction,
     pub update_conv_hist_f32: CudaFunction,
     pub concat_prev1_ct_f32_to_f16: CudaFunction,
+    pub concat_prev1_ct_f32_to_f16_padded: CudaFunction,
+    pub copy_ct_f32_to_f16_padded: CudaFunction,
     pub scatter_ct_tile_bias_f32: CudaFunction,
     pub slice_ct_f32_to_f16: CudaFunction,
     pub col2im_transconv1d_causal_f32: CudaFunction,
@@ -109,6 +120,8 @@ pub struct CudaKernels {
     pub im2col_1d_reflect_f16: CudaFunction,
     pub im2col_1d_causal_stride_f16: CudaFunction,
     pub clamp_f32: CudaFunction,
+    pub rvq_gather_sum_f16: CudaFunction,
+    pub conv1d_oc1_k7_hist_clamp_f32: CudaFunction,
 
     pub gemm_f16_f32_128x128_tn: CudaFunction,
     pub gemm_f16_f32_128x128_nn: CudaFunction,
@@ -116,6 +129,15 @@ pub struct CudaKernels {
     pub gemm_f16_f32_128x64_tn: CudaFunction,
     pub gemm_f16_f32_128x64_nn: CudaFunction,
     pub gemm_f16_f32_128x64_nt: CudaFunction,
+    pub gemm_f16_f32_128x32_tn: CudaFunction,
+    pub gemm_f16_f32_128x32_nn: CudaFunction,
+    pub gemm_f16_f32_128x32_nt: CudaFunction,
+    pub gemm_q8_f16_f32_128x128_tn: CudaFunction,
+    pub gemm_q8_f16_f32_128x64_tn: CudaFunction,
+    pub gemm_q8_f16_f32_128x32_tn: CudaFunction,
+    pub conv1d_causal_implicit_f16_f32_128x128: CudaFunction,
+    pub conv1d_causal_implicit_f16_f32_128x64: CudaFunction,
+    pub conv1d_causal_implicit_f16_f32_128x32: CudaFunction,
 }
 
 pub struct CudaRuntime {
@@ -195,7 +217,9 @@ impl CudaRuntime {
             rms_norm_f32: m_tr.load_function("rms_norm_f32")?,
             qk_norm_rope_neox_f32: m_tr.load_function("qk_norm_rope_neox_f32")?,
             qk_norm_rope_kv_write_decode_f16: m_tr.load_function("qk_norm_rope_kv_write_decode_f16")?,
+            qk_norm_rope_table_kv_write_decode_f16: m_tr.load_function("qk_norm_rope_table_kv_write_decode_f16")?,
             kv_cache_write_f16: m_tr.load_function("kv_cache_write_f16")?,
+            kv_cache_realloc_copy_f16: m_tr.load_function("kv_cache_realloc_copy_f16")?,
             gqa_attention_decode_f16kv_ptr: m_tr.load_function("gqa_attention_decode_f16kv_ptr")?,
             gqa_attention_decode_splitk_f16kv_ptr: m_tr.load_function("gqa_attention_decode_splitk_f16kv_ptr")?,
             gqa_attention_decode_splitk_reduce: m_tr.load_function("gqa_attention_decode_splitk_reduce")?,
@@ -207,6 +231,8 @@ impl CudaRuntime {
             gqa_grouped_to_attn_f32: m_tr.load_function("gqa_grouped_to_attn_f32")?,
             causal_sliding_attention_f32: m_tr.load_function("causal_sliding_attention_f32")?,
             causal_sliding_attention_f32_hist: m_tr.load_function("causal_sliding_attention_f32_hist")?,
+            rope_neox_kv_ring_write_f16: m_tr.load_function("rope_neox_kv_ring_write_f16")?,
+            causal_sliding_attention_f16_ring: m_tr.load_function("causal_sliding_attention_f16_ring")?,
             swiglu_f32: m_tr.load_function("swiglu_f32")?,
             silu_inplace_f32: m_tr.load_function("silu_inplace_f32")?,
             add_f32: m_tr.load_function("add_f32")?,
@@ -216,14 +242,21 @@ impl CudaRuntime {
             embed_gather_q8_0_soa: m_tr.load_function("embed_gather_q8_0_soa")?,
             embed_gather_q8_0_soa_indirect: m_tr.load_function("embed_gather_q8_0_soa_indirect")?,
             compose_talker_embed_16: m_tr.load_function("compose_talker_embed_16")?,
+            compose_talker_embed_16_indexed: m_tr.load_function("compose_talker_embed_16_indexed")?,
+            advance_decode_counters: m_tr.load_function("advance_decode_counters")?,
+            fill_philox_uniforms_16: m_tr.load_function("fill_philox_uniforms_16")?,
+            sample_talker_c0_f32: m_tr.load_function("sample_talker_c0_f32")?,
             sum_ref_codes_batch: m_tr.load_function("sum_ref_codes_batch")?,
             transpose_2d_f32: m_tr.load_function("transpose_2d_f32")?,
+            transpose_add_scaled_ct_f32: m_tr.load_function("transpose_add_scaled_ct_f32")?,
             sample_top_kp_f32_v2048: m_tr.load_function("sample_top_kp_f32_v2048")?,
 
             im2col_1d_causal_f16: m_co.load_function("im2col_1d_causal_f16")?,
             im2col_1d_causal_hist_f16: m_co.load_function("im2col_1d_causal_hist_f16")?,
             update_conv_hist_f32: m_co.load_function("update_conv_hist_f32")?,
             concat_prev1_ct_f32_to_f16: m_co.load_function("concat_prev1_ct_f32_to_f16")?,
+            concat_prev1_ct_f32_to_f16_padded: m_co.load_function("concat_prev1_ct_f32_to_f16_padded")?,
+            copy_ct_f32_to_f16_padded: m_co.load_function("copy_ct_f32_to_f16_padded")?,
             scatter_ct_tile_bias_f32: m_co.load_function("scatter_ct_tile_bias_f32")?,
             slice_ct_f32_to_f16: m_co.load_function("slice_ct_f32_to_f16")?,
             col2im_transconv1d_causal_f32: m_co.load_function("col2im_transconv1d_causal_f32")?,
@@ -238,6 +271,8 @@ impl CudaRuntime {
             im2col_1d_reflect_f16: m_co.load_function("im2col_1d_reflect_f16")?,
             im2col_1d_causal_stride_f16: m_co.load_function("im2col_1d_causal_stride_f16")?,
             clamp_f32: m_co.load_function("clamp_f32")?,
+            rvq_gather_sum_f16: m_co.load_function("rvq_gather_sum_f16")?,
+            conv1d_oc1_k7_hist_clamp_f32: m_co.load_function("conv1d_oc1_k7_hist_clamp_f32")?,
 
             gemm_f16_f32_128x128_tn: m_ge.load_function("gemm_f16_f32_128x128_tn")?,
             gemm_f16_f32_128x128_nn: m_ge.load_function("gemm_f16_f32_128x128_nn")?,
@@ -245,11 +280,20 @@ impl CudaRuntime {
             gemm_f16_f32_128x64_tn: m_ge.load_function("gemm_f16_f32_128x64_tn")?,
             gemm_f16_f32_128x64_nn: m_ge.load_function("gemm_f16_f32_128x64_nn")?,
             gemm_f16_f32_128x64_nt: m_ge.load_function("gemm_f16_f32_128x64_nt")?,
+            gemm_f16_f32_128x32_tn: m_ge.load_function("gemm_f16_f32_128x32_tn")?,
+            gemm_f16_f32_128x32_nn: m_ge.load_function("gemm_f16_f32_128x32_nn")?,
+            gemm_f16_f32_128x32_nt: m_ge.load_function("gemm_f16_f32_128x32_nt")?,
+            gemm_q8_f16_f32_128x128_tn: m_ge.load_function("gemm_q8_f16_f32_128x128_tn")?,
+            gemm_q8_f16_f32_128x64_tn: m_ge.load_function("gemm_q8_f16_f32_128x64_tn")?,
+            gemm_q8_f16_f32_128x32_tn: m_ge.load_function("gemm_q8_f16_f32_128x32_tn")?,
+            conv1d_causal_implicit_f16_f32_128x128: m_ge.load_function("conv1d_causal_implicit_f16_f32_128x128")?,
+            conv1d_causal_implicit_f16_f32_128x64: m_ge.load_function("conv1d_causal_implicit_f16_f32_128x64")?,
+            conv1d_causal_implicit_f16_f32_128x32: m_ge.load_function("conv1d_causal_implicit_f16_f32_128x32")?,
         };
 
-        // Pre-allocate modest scratchpads; grown lazily without zero-fill.
-        let w_f16_scratch = unsafe { stream.alloc::<f16>(4096 * 2048)? }; // 16 MB
-        let x_f16_scratch = unsafe { stream.alloc::<f16>(512 * 4096)? };  // 4 MB
+        // Pre-allocate minimal scratchpads; grown lazily on demand without zero-fill.
+        let w_f16_scratch = unsafe { stream.alloc::<f16>(1)? };          // 2 B (eliminated by W8A16 GEMM)
+        let x_f16_scratch = unsafe { stream.alloc::<f16>(64 * 1024)? };  // 128 KB
         let q8_1_qs = unsafe { stream.alloc::<i8>(2 * 4096)? };      // 8 KB
         let q8_1_ds = unsafe { stream.alloc::<f16>(2 * 128)? };      // 512 B
         let q8_1_qs_b = unsafe { stream.alloc::<i8>(2 * 4096)? };    // 8 KB

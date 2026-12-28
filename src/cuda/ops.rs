@@ -62,20 +62,25 @@ pub fn gemm_strided_batched_f16_to_f32<
     if m <= 0 || n <= 0 || batch_count <= 0 {
         return Ok(());
     }
-    let use_128x128 = batch_count == 1
+    let use_128x32 = n <= 40;
+    let use_128x128 = !use_128x32
+        && batch_count == 1
         && m >= 128
         && n >= 96
         && (m as i64) * (n as i64) >= 128 * 256
         && !(transa == GemmOp::N && transb == GemmOp::T && m <= 1024);
 
-    let (bm, bn, func) = match (use_128x128, transa, transb) {
-        (true, GemmOp::T, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_tn),
-        (true, GemmOp::N, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nn),
-        (true, GemmOp::N, GemmOp::T) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nt),
-        (false, GemmOp::T, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_tn),
-        (false, GemmOp::N, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nn),
-        (false, GemmOp::N, GemmOp::T) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nt),
-        (_, GemmOp::T, GemmOp::T) => bail!("unsupported GemmOp::(T, T) in pure-PTX WMMA GEMM"),
+    let (bm, bn, func) = match (use_128x32, use_128x128, transa, transb) {
+        (true, _, GemmOp::T, GemmOp::N) => (128u32, 32u32, &kernels.gemm_f16_f32_128x32_tn),
+        (true, _, GemmOp::N, GemmOp::N) => (128u32, 32u32, &kernels.gemm_f16_f32_128x32_nn),
+        (true, _, GemmOp::N, GemmOp::T) => (128u32, 32u32, &kernels.gemm_f16_f32_128x32_nt),
+        (false, true, GemmOp::T, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_tn),
+        (false, true, GemmOp::N, GemmOp::N) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nn),
+        (false, true, GemmOp::N, GemmOp::T) => (128u32, 128u32, &kernels.gemm_f16_f32_128x128_nt),
+        (false, false, GemmOp::T, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_tn),
+        (false, false, GemmOp::N, GemmOp::N) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nn),
+        (false, false, GemmOp::N, GemmOp::T) => (128u32, 64u32, &kernels.gemm_f16_f32_128x64_nt),
+        (_, _, GemmOp::T, GemmOp::T) => bail!("unsupported GemmOp::(T, T) in pure-PTX WMMA GEMM"),
     };
 
     let cfg = LaunchConfig {
@@ -156,12 +161,95 @@ pub fn dequant_q8_soa_to_f16(
     Ok(())
 }
 
+/// Direct W8A16 fused Q8_0 SoA -> FP16 WMMA -> FP32 GEMM (TN layout + optional fused bias).
+/// C[t_rows, M] = x_f16[t_rows, K] @ W[M, K]^T + bias[M].
+pub fn gemm_q8_f16_to_f32_tn(
+    rt: &CudaRuntime,
+    w: &Q8SoaMatrix,
+    x_f16: &CudaSlice<f16>,
+    bias: Option<&CudaSlice<f32>>,
+    y: &mut CudaSlice<f32>,
+    t_rows: usize,
+) -> Result<()> {
+    let m = w.nrows;
+    let k = w.ncols;
+    if m == 0 || t_rows == 0 {
+        return Ok(());
+    }
+    let (bn, func) = if t_rows <= 40 {
+        (32u32, &rt.kernels.gemm_q8_f16_f32_128x32_tn)
+    } else if t_rows <= 96 || (m as i64) * (t_rows as i64) < 128 * 256 {
+        (64u32, &rt.kernels.gemm_q8_f16_f32_128x64_tn)
+    } else {
+        (128u32, &rt.kernels.gemm_q8_f16_f32_128x128_tn)
+    };
+    let cfg = LaunchConfig {
+        grid_dim: ((m as u32).div_ceil(128), (t_rows as u32).div_ceil(bn), 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mi = m as i32;
+    let ni = t_rows as i32;
+    let ki = k as i32;
+    let null_ptr: u64 = 0;
+    unsafe {
+        let mut b = rt.stream.launch_builder(func);
+        b.arg(&w.qs).arg(&w.ds).arg(x_f16);
+        if let Some(bias_buf) = bias {
+            b.arg(bias_buf);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(y).arg(&mi).arg(&ni).arg(&ki).launch(cfg)?;
+    }
+    Ok(())
+}
+
 /// Fused RMSNorm + SoA Q8 quantization (1 block per row, single global read of x).
 /// Caller MUST ensure `rt.q8_1_qs` / `rt.q8_1_ds` are sized for `(nrows, dim)` beforehand.
 pub fn rms_norm_quantize_q8_1_into_scratch(
     rt: &mut CudaRuntime,
     x: &CudaSlice<f32>,
     w: &CudaSlice<f32>,
+    nrows: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<()> {
+    let nb = dim / 32;
+    debug_assert!(nb <= 128);
+    debug_assert!(rt.q8_1_qs.len() >= nrows * dim);
+    debug_assert!(rt.q8_1_ds.len() >= nrows * nb);
+    let num_warps = nb.min(32) as u32;
+    let cfg = LaunchConfig {
+        grid_dim: (nrows as u32, 1, 1),
+        block_dim: (32, num_warps, 1),
+        shared_mem_bytes: 0,
+    };
+    let nri = nrows as i32;
+    let di = dim as i32;
+    let null_ptr: u64 = 0;
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.rms_norm_quantize_q8_soa_f32)
+            .arg(x)
+            .arg(w)
+            .arg(&mut rt.q8_1_qs)
+            .arg(&mut rt.q8_1_ds)
+            .arg(&null_ptr)
+            .arg(&nri)
+            .arg(&di)
+            .arg(&eps)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Fused RMSNorm + SoA Q8 quantization ALSO writing the normalized F32 vector to `y_f32_out`.
+pub fn rms_norm_quantize_q8_1_with_f32_out(
+    rt: &mut CudaRuntime,
+    x: &CudaSlice<f32>,
+    w: &CudaSlice<f32>,
+    y_f32_out: &mut CudaSlice<f32>,
     nrows: usize,
     dim: usize,
     eps: f32,
@@ -185,6 +273,7 @@ pub fn rms_norm_quantize_q8_1_into_scratch(
             .arg(w)
             .arg(&mut rt.q8_1_qs)
             .arg(&mut rt.q8_1_ds)
+            .arg(y_f32_out)
             .arg(&nri)
             .arg(&di)
             .arg(&eps)
@@ -260,9 +349,9 @@ pub fn gemv_q8_soa_from_q8_1(
     let mi = m as i32;
     let ki = k as i32;
     let warps_per_block = 8u32;
-    let grid_warps = m as u32;
+    let rows_per_block = if t_rows == 1 { warps_per_block * 2 } else { warps_per_block };
     let cfg = LaunchConfig {
-        grid_dim: (grid_warps.div_ceil(warps_per_block), 1, 1),
+        grid_dim: ((m as u32).div_ceil(rows_per_block), 1, 1),
         block_dim: (32, warps_per_block, 1),
         shared_mem_bytes: 0,
     };
@@ -301,7 +390,7 @@ fn launch_gemv_n1_add(
     let ki = k as i32;
     let warps_per_block = 8u32;
     let cfg = LaunchConfig {
-        grid_dim: ((m as u32).div_ceil(warps_per_block), 1, 1),
+        grid_dim: ((m as u32).div_ceil(warps_per_block * 2), 1, 1),
         block_dim: (32, warps_per_block, 1),
         shared_mem_bytes: 0,
     };
@@ -418,7 +507,7 @@ pub fn gemv_q8_soa_qkv_n1_from_q8_1(
     let m_tot = mq + mk + mv;
     let warps_per_block = 8u32;
     let cfg = LaunchConfig {
-        grid_dim: ((m_tot as u32).div_ceil(warps_per_block), 1, 1),
+        grid_dim: ((m_tot as u32).div_ceil(warps_per_block * 2), 1, 1),
         block_dim: (32, warps_per_block, 1),
         shared_mem_bytes: 0,
     };
@@ -512,7 +601,7 @@ pub fn gemv_q8_soa_glu_q8_soa_n1_to_b(
     let ki = k as i32;
     let cfg = LaunchConfig {
         grid_dim: ((m / 32) as u32, 1, 1),
-        block_dim: (32, 32, 1),
+        block_dim: (32, 8, 1),
         shared_mem_bytes: 0,
     };
     unsafe {
@@ -568,7 +657,8 @@ pub fn gemv_q8_soa_glu_q8_soa_n2_to_b(
     Ok(())
 }
 
-/// Linear layer for T > 2 using pre-converted `rt.x_f16_scratch` (avoids redundant F32->F16 casts).
+/// Linear layer using pre-converted `rt.x_f16_scratch` via fused W8A16 WMMA GEMM.
+/// Eliminates `w_f16_scratch` allocation, global dequant write/read, and separate bias kernel.
 pub fn linear_q8_soa_from_f16_x(
     rt: &mut CudaRuntime,
     w: &Q8SoaMatrix,
@@ -576,53 +666,26 @@ pub fn linear_q8_soa_from_f16_x(
     y: &mut CudaSlice<f32>,
     t_rows: usize,
 ) -> Result<()> {
-    let m = w.nrows;
+    gemm_q8_f16_to_f32_tn(rt, w, &rt.x_f16_scratch, bias, y, t_rows)
+}
+
+/// Linear layer that ALWAYS runs the fused W8A16 WMMA path for all `t_rows >= 1`.
+/// Ensures universal chunk-size bit-exactness in `CodecDecoder` streaming.
+pub fn linear_q8_soa_wmma(
+    rt: &mut CudaRuntime,
+    w: &Q8SoaMatrix,
+    x: &CudaSlice<f32>,
+    bias: Option<&CudaSlice<f32>>,
+    y: &mut CudaSlice<f32>,
+    t_rows: usize,
+) -> Result<()> {
     let k = w.ncols;
-    let mi = m as i32;
-    let ki = k as i32;
-    rt.ensure_w_f16_scratch(m * k)?;
-    {
-        let total_chunks = ((m * k) >> 4) as u32;
-        let threads = 256u32;
-        let cfg = LaunchConfig {
-            grid_dim: (total_chunks.div_ceil(threads).min(65535), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.dequant_q8_0_soa_to_f16)
-                .arg(&w.qs)
-                .arg(&w.ds)
-                .arg(&mut rt.w_f16_scratch)
-                .arg(&mi)
-                .arg(&ki)
-                .launch(cfg)?;
-        }
-    }
-    gemm_f16_to_f32(
-        &rt.kernels,
-        &rt.stream,
-        GemmOp::T,
-        GemmOp::N,
-        mi,
-        t_rows as i32,
-        ki,
-        &rt.w_f16_scratch,
-        ki,
-        &rt.x_f16_scratch,
-        ki,
-        y,
-        mi,
-    )?;
-    if let Some(bias_buf) = bias {
-        add_bias_f32(rt, y, bias_buf, t_rows, m)?;
-    }
-    Ok(())
+    cast_x_to_f16_scratch(rt, x, t_rows * k)?;
+    gemm_q8_f16_to_f32_tn(rt, w, &rt.x_f16_scratch, bias, y, t_rows)
 }
 
 /// Linear layer: y[T, M] = x[T, K] @ W^T[K, M] + bias[M].
-/// Uses SoA dp4a GEMV for T=1/2 and dequant-to-F16 + pure-PTX WMMA GEMM (F32 compute) for T>2.
+/// Uses SoA dp4a GEMV for T=1/2 and fused W8A16 WMMA GEMM (F32 compute) for T>2.
 pub fn linear_q8_soa(
     rt: &mut CudaRuntime,
     w: &Q8SoaMatrix,
@@ -812,6 +875,104 @@ pub fn qk_norm_rope_kv_write_decode_f16(
             .arg(&ms)
             .arg(&rope_theta)
             .arg(&eps)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// 1-warp/head vectorized QK-norm + table NEOX RoPE + F16 KV write for decode (head_dim == 128).
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_table_kv_write_decode_f16(
+    rt: &CudaRuntime,
+    q: &mut CudaSlice<f32>,
+    k: &CudaSlice<f32>,
+    v: &CudaSlice<f32>,
+    q_norm_w: &CudaSlice<f32>,
+    k_norm_w: &CudaSlice<f32>,
+    rope_cos: &CudaSlice<f32>,
+    rope_sin: &CudaSlice<f32>,
+    k_cache: &mut CudaSlice<f16>,
+    v_cache: &mut CudaSlice<f16>,
+    n_head_q: usize,
+    n_head_kv: usize,
+    pos_ptr: Option<&CudaSlice<i32>>,
+    fixed_pos: usize,
+    max_seq: usize,
+    eps: f32,
+) -> Result<()> {
+    let total_heads = (n_head_q + n_head_kv) as u32;
+    let cfg = LaunchConfig {
+        grid_dim: (total_heads.div_ceil(8), 1, 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    let nq = n_head_q as i32;
+    let nkv = n_head_kv as i32;
+    let fp = fixed_pos as i32;
+    let ms = max_seq as i32;
+    let null_ptr: u64 = 0;
+    unsafe {
+        let mut b = rt
+            .stream
+            .launch_builder(&rt.kernels.qk_norm_rope_table_kv_write_decode_f16);
+        b.arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(q_norm_w)
+            .arg(k_norm_w)
+            .arg(rope_cos)
+            .arg(rope_sin)
+            .arg(k_cache)
+            .arg(v_cache)
+            .arg(&nq)
+            .arg(&nkv);
+        if let Some(pp) = pos_ptr {
+            b.arg(pp);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(&fp).arg(&ms).arg(&eps).launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Vectorized copy for layer-by-layer dynamic KV cache growth.
+pub fn kv_cache_realloc_copy_f16(
+    rt: &CudaRuntime,
+    src: &CudaSlice<f16>,
+    dst: &mut CudaSlice<f16>,
+    n_kv: usize,
+    copy_seq: usize,
+    head_dim: usize,
+    old_max_seq: usize,
+    new_max_seq: usize,
+) -> Result<()> {
+    if copy_seq == 0 {
+        return Ok(());
+    }
+    debug_assert_eq!(head_dim & 3, 0);
+    let total4 = (n_kv * copy_seq * (head_dim >> 2)) as u32;
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: (total4.div_ceil(threads).min(65535), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let nkvi = n_kv as i32;
+    let csi = copy_seq as i32;
+    let hdi = head_dim as i32;
+    let omi = old_max_seq as i32;
+    let nmi = new_max_seq as i32;
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.kv_cache_realloc_copy_f16)
+            .arg(src)
+            .arg(dst)
+            .arg(&nkvi)
+            .arg(&csi)
+            .arg(&hdi)
+            .arg(&omi)
+            .arg(&nmi)
             .launch(cfg)?;
     }
     Ok(())
@@ -1120,7 +1281,12 @@ pub fn gqa_attention_prefill_wmma(
     scale: f32,
 ) -> Result<()> {
     let group = n_head_q / n_head_kv;
+    let t_pad = (t + 31) & !31;
+    debug_assert!(t_pad <= max_seq);
+    debug_assert!(scores_f32.len() >= n_head_kv * group * t * t_pad);
+    debug_assert!(probs_f16.len() >= n_head_kv * group * t * t_pad);
     let ti = t as i32;
+    let tpi = t_pad as i32;
     let nqi = n_head_q as i32;
     let nkvi = n_head_kv as i32;
     let hdi = head_dim as i32;
@@ -1145,7 +1311,7 @@ pub fn gqa_attention_prefill_wmma(
 
     let stride_kv = (max_seq * head_dim) as i64;
     let stride_q = (group * t * head_dim) as i64;
-    let stride_s = (group * t * t) as i64;
+    let stride_s = (group * t * t_pad) as i64;
     gemm_strided_batched_f16_to_f32(
         &rt.kernels,
         &rt.stream,
@@ -1162,7 +1328,7 @@ pub fn gqa_attention_prefill_wmma(
         hdi,
         stride_q,
         scores_f32,
-        ti,
+        tpi,
         stride_s,
         nkvi,
     )?;
@@ -1173,6 +1339,7 @@ pub fn gqa_attention_prefill_wmma(
             .arg(&*scores_f32)
             .arg(&mut *probs_f16)
             .arg(&ti)
+            .arg(&tpi)
             .arg(&gi)
             .arg(&nkvi)
             .launch(LaunchConfig {
@@ -1189,13 +1356,13 @@ pub fn gqa_attention_prefill_wmma(
         GemmOp::N,
         hdi,
         g_t,
-        ti,
+        tpi,
         1.0,
         v_cache,
         hdi,
         stride_kv,
         &*probs_f16,
-        ti,
+        tpi,
         stride_s,
         o_grp_f32,
         hdi,
@@ -1370,7 +1537,243 @@ pub fn update_conv_hist_f32(
     Ok(())
 }
 
+/// In-place NEOX RoPE on Q [T, n_head * 64] + K/V ring-buffer F16 write for codec pre_tfm.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_neox_kv_ring_write_f16(
+    rt: &CudaRuntime,
+    q: &mut CudaSlice<f32>,
+    k: &CudaSlice<f32>,
+    v: &CudaSlice<f32>,
+    k_ring: &mut CudaSlice<f16>,
+    v_ring: &mut CudaSlice<f16>,
+    t_len: usize,
+    n_head: usize,
+    pos_offset: usize,
+    ring_mask: usize,
+    rope_theta: f32,
+) -> Result<()> {
+    let cfg = LaunchConfig {
+        grid_dim: (n_head as u32, t_len as u32, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let ti = t_len as i32;
+    let nh = n_head as i32;
+    let po = pos_offset as i32;
+    let rm = ring_mask as i32;
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.rope_neox_kv_ring_write_f16)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(k_ring)
+            .arg(v_ring)
+            .arg(&ti)
+            .arg(&nh)
+            .arg(&po)
+            .arg(&rm)
+            .arg(&rope_theta)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Ring-buffer FP16 sliding-window causal attention for streaming codec pre_tfm (head_dim == 64).
+#[allow(clippy::too_many_arguments)]
+pub fn causal_sliding_attention_f16_ring(
+    rt: &CudaRuntime,
+    q: &CudaSlice<f32>,
+    k_ring: &CudaSlice<f16>,
+    v_ring: &CudaSlice<f16>,
+    out: &mut CudaSlice<f32>,
+    pos_offset: usize,
+    t_len: usize,
+    n_head: usize,
+    window: usize,
+    ring_mask: usize,
+    scale: f32,
+) -> Result<()> {
+    let cfg = LaunchConfig {
+        grid_dim: (n_head as u32, (t_len as u32).div_ceil(4), 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    let po = pos_offset as i32;
+    let ti = t_len as i32;
+    let nh = n_head as i32;
+    let wi = window as i32;
+    let rm = ring_mask as i32;
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.causal_sliding_attention_f16_ring)
+            .arg(q)
+            .arg(k_ring)
+            .arg(v_ring)
+            .arg(out)
+            .arg(&po)
+            .arg(&ti)
+            .arg(&nh)
+            .arg(&wi)
+            .arg(&rm)
+            .arg(&scale)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Helper to launch implicit-im2col causal 1D Conv WMMA GEMM (eliminates im2col scratchpad).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_conv1d_causal_implicit_f16_f32(
+    rt: &CudaRuntime,
+    hist_ct: Option<&CudaSlice<f32>>,
+    x_ct: &CudaSlice<f32>,
+    w_f16: &CudaSlice<f16>,
+    bias: Option<&CudaSlice<f32>>,
+    y_ct: &mut CudaSlice<f32>,
+    ic: usize,
+    oc: usize,
+    t: usize,
+    k: usize,
+    dilation: usize,
+    hist_len: usize,
+) -> Result<()> {
+    if t == 0 || oc == 0 {
+        return Ok(());
+    }
+    let (bn, func) = if oc <= 40 {
+        (32u32, &rt.kernels.conv1d_causal_implicit_f16_f32_128x32)
+    } else if oc <= 96 || (t as i64) * (oc as i64) < 128 * 256 {
+        (64u32, &rt.kernels.conv1d_causal_implicit_f16_f32_128x64)
+    } else {
+        (128u32, &rt.kernels.conv1d_causal_implicit_f16_f32_128x128)
+    };
+    let cfg = LaunchConfig {
+        grid_dim: ((t as u32).div_ceil(128), (oc as u32).div_ceil(bn), 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let ici = ic as i32;
+    let oci = oc as i32;
+    let ti = t as i32;
+    let ki = k as i32;
+    let di = dilation as i32;
+    let hli = hist_len as i32;
+    let null_ptr: u64 = 0;
+    unsafe {
+        let mut b = rt.stream.launch_builder(func);
+        if let Some(h) = hist_ct {
+            b.arg(h);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(x_ct).arg(w_f16);
+        if let Some(bi) = bias {
+            b.arg(bi);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(y_ct)
+            .arg(&ici)
+            .arg(&oci)
+            .arg(&ti)
+            .arg(&ki)
+            .arg(&di)
+            .arg(&hli)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Dedicated causal Conv1d for OC == 1, K == 7, dilation == 1 with history & fused clamp.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_oc1_k7_hist_clamp_f32(
+    rt: &CudaRuntime,
+    hist_ct: Option<&CudaSlice<f32>>,
+    x_ct: &CudaSlice<f32>,
+    w_f16: &CudaSlice<f16>,
+    bias: Option<&CudaSlice<f32>>,
+    y: &mut CudaSlice<f32>,
+    ic: usize,
+    hist_len: usize,
+    t: usize,
+    lo: f32,
+    hi: f32,
+) -> Result<()> {
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: ((t as u32).div_ceil(threads), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: (ic * 7 * std::mem::size_of::<f32>()) as u32,
+    };
+    let ici = ic as i32;
+    let hli = hist_len as i32;
+    let ti = t as i32;
+    let null_ptr: u64 = 0;
+    unsafe {
+        let mut b = rt
+            .stream
+            .launch_builder(&rt.kernels.conv1d_oc1_k7_hist_clamp_f32);
+        if let Some(h) = hist_ct {
+            b.arg(h);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(x_ct).arg(w_f16);
+        if let Some(bi) = bias {
+            b.arg(bi);
+        } else {
+            b.arg(&null_ptr);
+        }
+        b.arg(y)
+            .arg(&ici)
+            .arg(&hli)
+            .arg(&ti)
+            .arg(&lo)
+            .arg(&hi)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// GPU FP16 RVQ codebook gather + FP32 accumulate -> FP16 [T, dim].
+#[allow(clippy::too_many_arguments)]
+pub fn rvq_gather_sum_f16(
+    rt: &CudaRuntime,
+    codebooks_f16: &CudaSlice<f16>,
+    codes_kt: &CudaView<'_, i32>,
+    out_tc_f16: &mut CudaSlice<f16>,
+    num_q: usize,
+    cb_size: usize,
+    t: usize,
+    dim: usize,
+) -> Result<()> {
+    let cfg = LaunchConfig {
+        grid_dim: (t as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let nqi = num_q as i32;
+    let csi = cb_size as i32;
+    let ti = t as i32;
+    let di = dim as i32;
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.rvq_gather_sum_f16)
+            .arg(codebooks_f16)
+            .arg(codes_kt)
+            .arg(out_tc_f16)
+            .arg(&nqi)
+            .arg(&csi)
+            .arg(&ti)
+            .arg(&di)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
 /// Stateful causal Conv1d reading left history `hist_ct [IC, hist_len]` and updating it in-place.
+/// Uses implicit-im2col WMMA GEMM (zero im2col buffer & 7x less DRAM traffic).
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_causal_stateful_f16(
     rt: &mut CudaRuntime,
@@ -1390,119 +1793,20 @@ pub fn conv1d_causal_stateful_f16(
         return conv1d_causal_f16(rt, x_ct, w_f16, bias, y_ct, ic, oc, t, 1, 1);
     }
 
-    let ick = ic * k;
-    const MAX_COL_ELEMS: usize = 16_000_000;
-    let tile_t = (MAX_COL_ELEMS / ick).max(1).min(t);
-    let ici = ic as i32;
-    let oci = oc as i32;
-    let hl = hist_len as i32;
-    let ti = t as i32;
-    let ki = k as i32;
-    let di = dilation as i32;
-    let threads = 256u32;
-
-    if tile_t == t {
-        rt.ensure_codec_col_f16(t * ick)?;
-        let total = (t * ick) as u32;
-        let zero_i = 0i32;
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.im2col_1d_causal_hist_f16)
-                .arg(&*hist_ct)
-                .arg(x_ct)
-                .arg(&mut rt.codec_col_f16)
-                .arg(&ici)
-                .arg(&hl)
-                .arg(&ti)
-                .arg(&ki)
-                .arg(&di)
-                .arg(&zero_i)
-                .arg(&ti)
-                .launch(LaunchConfig {
-                    grid_dim: (total.div_ceil(threads).min(65535), 1, 1),
-                    block_dim: (threads, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
-        gemm_f16_to_f32(
-            &rt.kernels,
-            &rt.stream,
-            GemmOp::T,
-            GemmOp::N,
-            ti,
-            oci,
-            ick as i32,
-            &rt.codec_col_f16,
-            ick as i32,
-            w_f16,
-            ick as i32,
-            y_ct,
-            ti,
-        )?;
-        add_bias_ch_first_f32(rt, y_ct, bias, oc, t)?;
-    } else {
-        rt.ensure_codec_col_f16(tile_t * ick)?;
-        rt.ensure_codec_tile_f32(oc * tile_t)?;
-        let mut t_start = 0usize;
-        while t_start < t {
-            let cur = (t - t_start).min(tile_t);
-            let cur_i = cur as i32;
-            let ts_i = t_start as i32;
-            let total_col = (cur * ick) as u32;
-            unsafe {
-                rt.stream
-                    .launch_builder(&rt.kernels.im2col_1d_causal_hist_f16)
-                    .arg(&*hist_ct)
-                    .arg(x_ct)
-                    .arg(&mut rt.codec_col_f16)
-                    .arg(&ici)
-                    .arg(&hl)
-                    .arg(&ti)
-                    .arg(&ki)
-                    .arg(&di)
-                    .arg(&ts_i)
-                    .arg(&cur_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (total_col.div_ceil(threads).min(65535), 1, 1),
-                        block_dim: (threads, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
-            gemm_f16_to_f32(
-                &rt.kernels,
-                &rt.stream,
-                GemmOp::T,
-                GemmOp::N,
-                cur_i,
-                oci,
-                ick as i32,
-                &rt.codec_col_f16,
-                ick as i32,
-                w_f16,
-                ick as i32,
-                &mut rt.codec_tile_f32,
-                cur_i,
-            )?;
-            let total_out = (oc * cur) as u32;
-            unsafe {
-                rt.stream
-                    .launch_builder(&rt.kernels.scatter_ct_tile_bias_f32)
-                    .arg(&rt.codec_tile_f32)
-                    .arg(bias)
-                    .arg(&mut *y_ct)
-                    .arg(&oci)
-                    .arg(&ti)
-                    .arg(&ts_i)
-                    .arg(&cur_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
-                        block_dim: (threads, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
-            t_start += cur;
-        }
-    }
+    launch_conv1d_causal_implicit_f16_f32(
+        rt,
+        if hist_len > 0 { Some(&*hist_ct) } else { None },
+        x_ct,
+        w_f16,
+        Some(bias),
+        y_ct,
+        ic,
+        oc,
+        t,
+        k,
+        dilation,
+        hist_len,
+    )?;
 
     if hist_len > 0 {
         update_conv_hist_f32(rt, hist_ct, x_ct, ic, hist_len, t)?;
@@ -1547,6 +1851,7 @@ pub fn dwconv1d_causal_k7_stateful_f32(
 }
 
 /// Stateful causal ConvTranspose1d (K == 2 * stride) using `prev1_ct [IC, 1]` and `has_prev`.
+/// Pads activation row stride to a multiple of 8 for 100% cp.async alignment and tiles <= 12 MiB.
 #[allow(clippy::too_many_arguments)]
 pub fn transconv1d_causal_stateful_f16(
     rt: &mut CudaRuntime,
@@ -1568,77 +1873,117 @@ pub fn transconv1d_causal_stateful_f16(
         return Ok(());
     }
 
-    let t_ext = t_in + 1;
     let ock = oc * k;
     let y_stride_t = t_in * stride;
+    const MAX_GEMM_ELEMS: usize = 3_000_000; // 12 MB in F32
+    let tile_in = (MAX_GEMM_ELEMS / ock).max(2).min(t_in);
     let ici = ic as i32;
     let oci = oc as i32;
     let ki = k as i32;
     let si = stride as i32;
     let yst = y_stride_t as i32;
+    let tii = t_in as i32;
     let threads = 256u32;
 
-    rt.ensure_x_f16_scratch(ic * t_ext)?;
-    rt.ensure_codec_gemm_f32(t_ext * ock)?;
+    let max_halo = tile_in + 1;
+    let max_ld_x = (max_halo + 7) & !7;
+    rt.ensure_x_f16_scratch(ic * max_ld_x)?;
+    rt.ensure_codec_gemm_f32(max_halo * ock)?;
 
-    let total_cat = (ic * t_ext) as u32;
-    let ti = t_in as i32;
-    unsafe {
-        rt.stream
-            .launch_builder(&rt.kernels.concat_prev1_ct_f32_to_f16)
-            .arg(&*prev1_ct)
-            .arg(x_ct)
-            .arg(&mut rt.x_f16_scratch)
-            .arg(&ici)
-            .arg(&ti)
-            .launch(LaunchConfig {
-                grid_dim: (total_cat.div_ceil(threads).min(65535), 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
-    }
+    let mut t_in_start = 0usize;
+    while t_in_start < t_in {
+        let t_in_end = (t_in_start + tile_in).min(t_in);
+        let cur_in = t_in_end - t_in_start;
+        let halo_len = cur_in + 1;
+        let ld_x = (halo_len + 7) & !7;
+        let ld_x_i = ld_x as i32;
 
-    gemm_f16_to_f32(
-        &rt.kernels,
-        &rt.stream,
-        GemmOp::N,
-        GemmOp::T,
-        ock as i32,
-        t_ext as i32,
-        ici,
-        w_f16,
-        ock as i32,
-        &rt.x_f16_scratch,
-        t_ext as i32,
-        &mut rt.codec_gemm_f32,
-        ock as i32,
-    )?;
+        if t_in_start == 0 {
+            let cur_i = cur_in as i32;
+            let total_cat = (ic * ld_x) as u32;
+            unsafe {
+                rt.stream
+                    .launch_builder(&rt.kernels.concat_prev1_ct_f32_to_f16_padded)
+                    .arg(&*prev1_ct)
+                    .arg(x_ct)
+                    .arg(&mut rt.x_f16_scratch)
+                    .arg(&ici)
+                    .arg(&tii)
+                    .arg(&cur_i)
+                    .arg(&ld_x_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (total_cat.div_ceil(threads).min(65535), 1, 1),
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else {
+            let src_start_i = (t_in_start - 1) as i32;
+            let hl_i = halo_len as i32;
+            let total_cp = (ic * ld_x) as u32;
+            unsafe {
+                rt.stream
+                    .launch_builder(&rt.kernels.copy_ct_f32_to_f16_padded)
+                    .arg(x_ct)
+                    .arg(&mut rt.x_f16_scratch)
+                    .arg(&ici)
+                    .arg(&tii)
+                    .arg(&src_start_i)
+                    .arg(&hl_i)
+                    .arg(&ld_x_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (total_cp.div_ceil(threads).min(65535), 1, 1),
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
 
-    let zero_i = 0i32;
-    let te_i = t_ext as i32;
-    let tos_i = stride as i32;
-    let toe_i = (t_ext * stride) as i32;
-    let total_out = (oc * y_stride_t) as u32;
-    unsafe {
-        rt.stream
-            .launch_builder(&rt.kernels.col2im_transconv1d_causal_f32)
-            .arg(&rt.codec_gemm_f32)
-            .arg(bias)
-            .arg(&mut *y_ct)
-            .arg(&oci)
-            .arg(&ki)
-            .arg(&si)
-            .arg(&yst)
-            .arg(&si)
-            .arg(&zero_i)
-            .arg(&te_i)
-            .arg(&tos_i)
-            .arg(&toe_i)
-            .launch(LaunchConfig {
-                grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
+        gemm_f16_to_f32(
+            &rt.kernels,
+            &rt.stream,
+            GemmOp::N,
+            GemmOp::T,
+            ock as i32,
+            halo_len as i32,
+            ici,
+            w_f16,
+            ock as i32,
+            &rt.x_f16_scratch,
+            ld_x_i,
+            &mut rt.codec_gemm_f32,
+            ock as i32,
+        )?;
+
+        let hs_i = t_in_start as i32;
+        let hl_i = halo_len as i32;
+        let tos_i = ((t_in_start + 1) * stride) as i32;
+        let toe_i = ((t_in_end + 1) * stride) as i32;
+        let out_len = (toe_i - tos_i) as usize;
+        let total_out = (oc * out_len) as u32;
+        unsafe {
+            rt.stream
+                .launch_builder(&rt.kernels.col2im_transconv1d_causal_f32)
+                .arg(&rt.codec_gemm_f32)
+                .arg(bias)
+                .arg(&mut *y_ct)
+                .arg(&oci)
+                .arg(&ki)
+                .arg(&si)
+                .arg(&yst)
+                .arg(&si)
+                .arg(&hs_i)
+                .arg(&hl_i)
+                .arg(&tos_i)
+                .arg(&toe_i)
+                .launch(LaunchConfig {
+                    grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+
+        t_in_start = t_in_end;
     }
 
     update_conv_hist_f32(rt, prev1_ct, x_ct, ic, 1, t_in)
@@ -1888,6 +2233,122 @@ pub fn compose_talker_embed_16(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn compose_talker_embed_16_indexed(
+    rt: &CudaRuntime,
+    qs_ptrs: &CudaSlice<u64>,
+    ds_ptrs: &CudaSlice<u64>,
+    codes16: &CudaSlice<i32>,
+    trailing_text: &CudaSlice<f32>,
+    tts_pad: &CudaSlice<f32>,
+    step_ptr: &CudaSlice<i32>,
+    t_trailing_ptr: &CudaSlice<i32>,
+    out: &mut CudaSlice<f32>,
+    dim: usize,
+) -> Result<()> {
+    let di = dim as i32;
+    let threads = 256u32;
+    let cfg = LaunchConfig {
+        grid_dim: ((dim as u32).div_ceil(threads), 1, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.compose_talker_embed_16_indexed)
+            .arg(qs_ptrs)
+            .arg(ds_ptrs)
+            .arg(codes16)
+            .arg(trailing_text)
+            .arg(tts_pad)
+            .arg(step_ptr)
+            .arg(t_trailing_ptr)
+            .arg(out)
+            .arg(&di)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+pub fn advance_decode_counters(
+    rt: &CudaRuntime,
+    pos_ptr: &mut CudaSlice<i32>,
+    step_ptr: &mut CudaSlice<i32>,
+) -> Result<()> {
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.advance_decode_counters)
+            .arg(pos_ptr)
+            .arg(step_ptr)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+pub fn fill_philox_uniforms_16(
+    rt: &CudaRuntime,
+    seed_ptr: &CudaSlice<u64>,
+    step_ptr: &CudaSlice<i32>,
+    u0_out: &mut CudaSlice<f32>,
+    u15_out: &mut CudaSlice<f32>,
+) -> Result<()> {
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.fill_philox_uniforms_16)
+            .arg(seed_ptr)
+            .arg(step_ptr)
+            .arg(u0_out)
+            .arg(u15_out)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sample_talker_c0_f32(
+    rt: &CudaRuntime,
+    logits: &CudaSlice<f32>,
+    u_ptr: &CudaSlice<f32>,
+    params4: &CudaSlice<f32>,
+    seen_mask: &mut CudaSlice<u8>,
+    dst_code: &mut CudaViewMut<'_, i32>,
+    vocab_size: usize,
+    suppress_lo: usize,
+    eos_id: i32,
+) -> Result<()> {
+    let vi = vocab_size as i32;
+    let slo = suppress_lo as i32;
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.sample_talker_c0_f32)
+            .arg(logits)
+            .arg(u_ptr)
+            .arg(params4)
+            .arg(seen_mask)
+            .arg(dst_code)
+            .arg(&vi)
+            .arg(&slo)
+            .arg(&eos_id)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
 pub fn sum_ref_codes_batch(
     rt: &CudaRuntime,
     talker_codec_embd: &Q8SoaMatrix,
@@ -1976,8 +2437,8 @@ pub fn transpose_2d_f32(
     let ri = rows as i32;
     let ci = cols as i32;
     let cfg = LaunchConfig {
-        grid_dim: ((cols as u32).div_ceil(16), (rows as u32).div_ceil(16), 1),
-        block_dim: (16, 16, 1),
+        grid_dim: ((cols as u32).div_ceil(32), (rows as u32).div_ceil(32), 1),
+        block_dim: (32, 8, 1),
         shared_mem_bytes: 0,
     };
     unsafe {
@@ -1986,6 +2447,35 @@ pub fn transpose_2d_f32(
             .arg(src)
             .arg(dst)
             .arg(&ri)
+            .arg(&ci)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
+
+/// Fused in-place transpose + scaled residual add: dst_ct[c, t] += src_tc[t, c] * gamma[c].
+pub fn transpose_add_scaled_ct_f32(
+    rt: &CudaRuntime,
+    dst_ct: &mut CudaSlice<f32>,
+    src_tc: &CudaSlice<f32>,
+    gamma: &CudaSlice<f32>,
+    t_len: usize,
+    c_dim: usize,
+) -> Result<()> {
+    let ti = t_len as i32;
+    let ci = c_dim as i32;
+    let cfg = LaunchConfig {
+        grid_dim: ((c_dim as u32).div_ceil(32), (t_len as u32).div_ceil(32), 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        rt.stream
+            .launch_builder(&rt.kernels.transpose_add_scaled_ct_f32)
+            .arg(dst_ct)
+            .arg(src_tc)
+            .arg(gamma)
+            .arg(&ti)
             .arg(&ci)
             .launch(cfg)?;
     }
@@ -2010,13 +2500,11 @@ pub fn conv1d_causal_f16(
     dilation: usize,
 ) -> Result<()> {
     let ick = ic * k;
-    const MAX_COL_ELEMS: usize = 16_000_000; // 32 MB in F16
+    const MAX_COL_ELEMS: usize = 4_000_000; // 8 MB in F16 (reuses x_f16_scratch for k=1)
     let tile_t = (MAX_COL_ELEMS / ick).max(1).min(t);
     let ici = ic as i32;
     let oci = oc as i32;
     let ti = t as i32;
-    let ki = k as i32;
-    let di = dilation as i32;
     let threads = 256u32;
 
     if k == 1 && dilation == 1 {
@@ -2024,7 +2512,7 @@ pub fn conv1d_causal_f16(
         // X_row [IC, cur] = X_col [cur, IC], W_row [OC, IC] = W_col [IC, OC]
         // C_col [cur, OC] = X_col @ W_col = C_row [OC, cur].
         if tile_t == t {
-            rt.ensure_codec_col_f16(t * ic)?;
+            rt.ensure_x_f16_scratch(t * ic)?;
             let n = t * ic;
             let ni = n as i32;
             let cfg = LaunchConfig {
@@ -2036,7 +2524,7 @@ pub fn conv1d_causal_f16(
                 rt.stream
                     .launch_builder(&rt.kernels.f32_to_f16)
                     .arg(x_ct)
-                    .arg(&mut rt.codec_col_f16)
+                    .arg(&mut rt.x_f16_scratch)
                     .arg(&ni)
                     .launch(cfg)?;
             }
@@ -2048,7 +2536,7 @@ pub fn conv1d_causal_f16(
                 ti,
                 oci,
                 ici,
-                &rt.codec_col_f16,
+                &rt.x_f16_scratch,
                 ti,
                 w_f16,
                 ici,
@@ -2059,7 +2547,7 @@ pub fn conv1d_causal_f16(
             return Ok(());
         }
 
-        rt.ensure_codec_col_f16(tile_t * ic)?;
+        rt.ensure_x_f16_scratch(tile_t * ic)?;
         rt.ensure_codec_tile_f32(oc * tile_t)?;
         let mut t_start = 0usize;
         while t_start < t {
@@ -2077,7 +2565,7 @@ pub fn conv1d_causal_f16(
                 rt.stream
                     .launch_builder(&rt.kernels.slice_ct_f32_to_f16)
                     .arg(x_ct)
-                    .arg(&mut rt.codec_col_f16)
+                    .arg(&mut rt.x_f16_scratch)
                     .arg(&ici)
                     .arg(&ti)
                     .arg(&t_start_i)
@@ -2093,7 +2581,7 @@ pub fn conv1d_causal_f16(
                 cur_i,
                 oci,
                 ici,
-                &rt.codec_col_f16,
+                &rt.x_f16_scratch,
                 cur_i,
                 w_f16,
                 ici,
@@ -2124,122 +2612,15 @@ pub fn conv1d_causal_f16(
         return Ok(());
     }
 
-    if tile_t == t {
-        rt.ensure_codec_col_f16(t * ick)?;
-        let total = (t * ick) as u32;
-        let cfg = LaunchConfig {
-            grid_dim: (total.div_ceil(threads).min(65535), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let t_start_i = 0i32;
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.im2col_1d_causal_f16)
-                .arg(x_ct)
-                .arg(&mut rt.codec_col_f16)
-                .arg(&ici)
-                .arg(&ti)
-                .arg(&ki)
-                .arg(&di)
-                .arg(&t_start_i)
-                .arg(&ti)
-                .launch(cfg)?;
-        }
-
-        gemm_f16_to_f32(
-            &rt.kernels,
-            &rt.stream,
-            GemmOp::T,
-            GemmOp::N,
-            ti,
-            oci,
-            ick as i32,
-            &rt.codec_col_f16,
-            ick as i32,
-            w_f16,
-            ick as i32,
-            y_ct,
-            ti,
-        )?;
-
-        add_bias_ch_first_f32(rt, y_ct, bias, oc, t)?;
-        return Ok(());
-    }
-
-    // Tiled path using reusable scratchpads (keeps peak VRAM bounded on 8 GB Jetson).
-    rt.ensure_codec_col_f16(tile_t * ick)?;
-    rt.ensure_codec_tile_f32(oc * tile_t)?;
-
-    let mut t_start = 0usize;
-    while t_start < t {
-        let cur = (t - t_start).min(tile_t);
-        let cur_i = cur as i32;
-        let t_start_i = t_start as i32;
-
-        let total_col = (cur * ick) as u32;
-        let cfg_col = LaunchConfig {
-            grid_dim: (total_col.div_ceil(threads).min(65535), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.im2col_1d_causal_f16)
-                .arg(x_ct)
-                .arg(&mut rt.codec_col_f16)
-                .arg(&ici)
-                .arg(&ti)
-                .arg(&ki)
-                .arg(&di)
-                .arg(&t_start_i)
-                .arg(&cur_i)
-                .launch(cfg_col)?;
-        }
-
-        gemm_f16_to_f32(
-            &rt.kernels,
-            &rt.stream,
-            GemmOp::T,
-            GemmOp::N,
-            cur_i,
-            oci,
-            ick as i32,
-            &rt.codec_col_f16,
-            ick as i32,
-            w_f16,
-            ick as i32,
-            &mut rt.codec_tile_f32,
-            cur_i,
-        )?;
-
-        let total_out = (oc * cur) as u32;
-        let cfg_out = LaunchConfig {
-            grid_dim: (total_out.div_ceil(threads).min(65535), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.scatter_ct_tile_bias_f32)
-                .arg(&rt.codec_tile_f32)
-                .arg(bias)
-                .arg(&mut *y_ct)
-                .arg(&oci)
-                .arg(&ti)
-                .arg(&t_start_i)
-                .arg(&cur_i)
-                .launch(cfg_out)?;
-        }
-
-        t_start += cur;
-    }
-    Ok(())
+    // k > 1: implicit-im2col causal 1D Conv WMMA GEMM (zero im2col buffer & 7x less DRAM traffic).
+    launch_conv1d_causal_implicit_f16_f32(
+        rt, None, x_ct, w_f16, Some(bias), y_ct, ic, oc, t, k, dilation, 0,
+    )
 }
 
 /// Causal ConvTranspose1d on channel-major x_ct [IC, T_in] -> y_ct [OC, T_in * stride].
 /// w_f16 has GGUF shape (K, OC, IC) = contiguous [IC, OC * K] F16.
-/// Automatically tiles along T_in with left halo using reusable scratchpads (<= ~48 MB F32).
+/// Pads activation row stride to multiple of 8 for cp.async and tiles <= 12 MiB.
 #[allow(clippy::too_many_arguments)]
 pub fn transconv1d_causal_f16(
     rt: &mut CudaRuntime,
@@ -2255,7 +2636,7 @@ pub fn transconv1d_causal_f16(
 ) -> Result<()> {
     let ock = oc * k;
     let t_out = t_in * stride;
-    const MAX_GEMM_ELEMS: usize = 12_000_000; // 48 MB in F32
+    const MAX_GEMM_ELEMS: usize = 3_000_000; // 12 MB in F32
     let left_halo = (k.saturating_sub(1)) / stride;
     let tile_in = (MAX_GEMM_ELEMS / ock).max(left_halo + 2).min(t_in);
     let threads = 256u32;
@@ -2263,87 +2644,25 @@ pub fn transconv1d_causal_f16(
     let ki = k as i32;
     let si = stride as i32;
     let toi = t_out as i32;
-
-    if tile_in == t_in {
-        rt.ensure_x_f16_scratch(ic * t_in)?;
-        rt.ensure_codec_gemm_f32(t_in * ock)?;
-        {
-            let n = ic * t_in;
-            let ni = n as i32;
-            let cfg = LaunchConfig {
-                grid_dim: ((n as u32).div_ceil(threads).min(65535), 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                rt.stream
-                    .launch_builder(&rt.kernels.f32_to_f16)
-                    .arg(x_ct)
-                    .arg(&mut rt.x_f16_scratch)
-                    .arg(&ni)
-                    .launch(cfg)?;
-            }
-        }
-
-        gemm_f16_to_f32(
-            &rt.kernels,
-            &rt.stream,
-            GemmOp::N,
-            GemmOp::T,
-            ock as i32,
-            t_in as i32,
-            ic as i32,
-            w_f16,
-            ock as i32,
-            &rt.x_f16_scratch,
-            t_in as i32,
-            &mut rt.codec_gemm_f32,
-            ock as i32,
-        )?;
-
-        let total = (oc * t_out) as u32;
-        let cfg = LaunchConfig {
-            grid_dim: (total.div_ceil(threads).min(65535), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let zero_i = 0i32;
-        let tii = t_in as i32;
-        unsafe {
-            rt.stream
-                .launch_builder(&rt.kernels.col2im_transconv1d_causal_f32)
-                .arg(&rt.codec_gemm_f32)
-                .arg(bias)
-                .arg(y_ct)
-                .arg(&oci)
-                .arg(&ki)
-                .arg(&si)
-                .arg(&toi)
-                .arg(&zero_i)
-                .arg(&zero_i)
-                .arg(&tii)
-                .arg(&zero_i)
-                .arg(&toi)
-                .launch(cfg)?;
-        }
-        return Ok(());
-    }
-
-    let max_halo = tile_in + left_halo;
-    rt.ensure_x_f16_scratch(ic * max_halo)?;
-    rt.ensure_codec_gemm_f32(max_halo * ock)?;
     let ici = ic as i32;
     let tii = t_in as i32;
+
+    let max_halo = (tile_in + left_halo).min(t_in);
+    let max_ld_x = (max_halo + 7) & !7;
+    rt.ensure_x_f16_scratch(ic * max_ld_x)?;
+    rt.ensure_codec_gemm_f32(max_halo * ock)?;
 
     let mut t_in_start = 0usize;
     while t_in_start < t_in {
         let t_in_end = (t_in_start + tile_in).min(t_in);
         let halo_start = t_in_start.saturating_sub(left_halo);
         let halo_len = t_in_end - halo_start;
+        let ld_x = (halo_len + 7) & !7;
+        let ld_x_i = ld_x as i32;
         let t_out_start = t_in_start * stride;
         let t_out_end = t_in_end * stride;
 
-        let total_slice = (ic * halo_len) as u32;
+        let total_slice = (ic * ld_x) as u32;
         let cfg_slice = LaunchConfig {
             grid_dim: (total_slice.div_ceil(threads).min(65535), 1, 1),
             block_dim: (threads, 1, 1),
@@ -2353,13 +2672,14 @@ pub fn transconv1d_causal_f16(
         let hl_i = halo_len as i32;
         unsafe {
             rt.stream
-                .launch_builder(&rt.kernels.slice_ct_f32_to_f16)
+                .launch_builder(&rt.kernels.copy_ct_f32_to_f16_padded)
                 .arg(x_ct)
                 .arg(&mut rt.x_f16_scratch)
                 .arg(&ici)
                 .arg(&tii)
                 .arg(&hs_i)
                 .arg(&hl_i)
+                .arg(&ld_x_i)
                 .launch(cfg_slice)?;
         }
 
@@ -2374,7 +2694,7 @@ pub fn transconv1d_causal_f16(
             w_f16,
             ock as i32,
             &rt.x_f16_scratch,
-            hl_i,
+            ld_x_i,
             &mut rt.codec_gemm_f32,
             ock as i32,
         )?;

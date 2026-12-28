@@ -1,7 +1,6 @@
 use crate::bpe::BpeTokenizer;
-use crate::cuda::ops;
 use crate::cuda::{CudaRuntime, Q8SoaMatrix};
-use crate::gguf::GgufFile;
+use crate::gguf::TalkerCpuTables;
 use crate::model::talker::TalkerModel;
 use anyhow::{bail, Result};
 
@@ -18,7 +17,7 @@ pub struct PromptOutput {
 
 fn project_text_ids(
     rt: &mut CudaRuntime,
-    gf: &GgufFile,
+    tables: &TalkerCpuTables,
     talker: &TalkerModel,
     ids: &[i32],
 ) -> Result<Vec<f32>> {
@@ -28,27 +27,9 @@ fn project_text_ids(
     let th = talker.text_hidden_size;
     let mut rows = vec![0.0f32; ids.len() * th];
     for (i, &id) in ids.iter().enumerate() {
-        gf.dequant_row_f32("talker.text_embd.weight", id as usize, &mut rows[i * th..(i + 1) * th])?;
+        tables.dequant_text_row(id as usize, &mut rows[i * th..(i + 1) * th])?;
     }
     talker.project_text_rows(rt, &rows, ids.len())
-}
-
-fn sum_ref_codes_gpu(
-    rt: &CudaRuntime,
-    talker_codec_embd: &Q8SoaMatrix,
-    cp_codec_embds: &[Q8SoaMatrix],
-    ref_codes_kt: &[i32],
-    ref_t: usize,
-    num_code_groups: usize,
-) -> Result<Vec<f32>> {
-    ops::sum_ref_codes_batch(
-        rt,
-        talker_codec_embd,
-        cp_codec_embds,
-        ref_codes_kt,
-        ref_t,
-        num_code_groups,
-    )
 }
 
 fn add_in_place(dst: &mut [f32], src: &[f32]) {
@@ -60,8 +41,8 @@ fn add_in_place(dst: &mut [f32], src: &[f32]) {
 #[allow(clippy::too_many_arguments)]
 pub fn build_prompt(
     rt: &mut CudaRuntime,
-    talker_gf: &GgufFile,
-    talker: &TalkerModel,
+    tables: &TalkerCpuTables,
+    talker: &mut TalkerModel,
     cp_codec_embds: &[Q8SoaMatrix],
     tok: &BpeTokenizer,
     utterance_text: &str,
@@ -127,7 +108,7 @@ pub fn build_prompt(
     } else {
         let special_proj = project_text_ids(
             rt,
-            talker_gf,
+            tables,
             talker,
             &[
                 talker.text_specials.tts_bos_id,
@@ -137,16 +118,8 @@ pub fn build_prompt(
         )?;
         let mut c_pad = vec![0.0f32; hidden];
         let mut c_bos = vec![0.0f32; hidden];
-        talker_gf.dequant_row_f32(
-            "talker.codec_embd.weight",
-            talker.codec_specials.pad_id as usize,
-            &mut c_pad,
-        )?;
-        talker_gf.dequant_row_f32(
-            "talker.codec_embd.weight",
-            talker.codec_specials.bos_id as usize,
-            &mut c_bos,
-        )?;
+        tables.dequant_codec_row(talker.codec_specials.pad_id as usize, &mut c_pad)?;
+        tables.dequant_codec_row(talker.codec_specials.bos_id as usize, &mut c_bos)?;
         owned_cache = crate::model::talker::PromptCache {
             tts_bos_emb: special_proj[0..hidden].to_vec(),
             tts_eos_emb: special_proj[hidden..2 * hidden].to_vec(),
@@ -156,11 +129,11 @@ pub fn build_prompt(
         };
         &owned_cache
     };
-    let tts_bos_emb = pc.tts_bos_emb.as_slice();
-    let tts_eos_emb = pc.tts_eos_emb.as_slice();
+    let tts_bos_emb = pc.tts_bos_emb.clone();
+    let tts_eos_emb = pc.tts_eos_emb.clone();
     let tts_pad_emb = pc.tts_pad_emb.clone();
-    let codec_pad_emb = pc.codec_pad_emb.as_slice();
-    let codec_bos_emb = pc.codec_bos_emb.as_slice();
+    let codec_pad_emb = pc.codec_pad_emb.clone();
+    let codec_bos_emb = pc.codec_bos_emb.clone();
 
     // Codec prefill list
     let mut codec_prefill = if language_id < 0 {
@@ -218,33 +191,34 @@ pub fn build_prompt(
         t_ctx = head_len + codec_left_len + n_text + 2;
         input_embed = vec![0.0f32; t_ctx * hidden];
 
-        // head: instruct_ids + ids[0..3]
-        let mut head_ids = Vec::with_capacity(head_len);
-        head_ids.extend_from_slice(&instruct_ids);
-        head_ids.extend_from_slice(&ids[0..3]);
-        let head_emb = project_text_ids(rt, talker_gf, talker, &head_ids)?;
-        input_embed[0..head_len * hidden].copy_from_slice(&head_emb);
+        // Single batched text projection: [instruct_ids, ids[0..3], ids[3..3 + n_text]]
+        let mut all_ids = Vec::with_capacity(head_len + n_text);
+        all_ids.extend_from_slice(&instruct_ids);
+        all_ids.extend_from_slice(&ids[0..3]);
+        all_ids.extend_from_slice(&ids[3..3 + n_text]);
+        let all_emb = project_text_ids(rt, tables, talker, &all_ids)?;
+        input_embed[0..head_len * hidden].copy_from_slice(&all_emb[0..head_len * hidden]);
 
         let mut row = head_len;
         let mut ce = vec![0.0f32; hidden];
         for (i, &cid) in codec_left.iter().enumerate() {
             let dst = &mut input_embed[row * hidden..(row + 1) * hidden];
             if i == codec_left_len - 1 {
-                dst.copy_from_slice(tts_bos_emb);
+                dst.copy_from_slice(&tts_bos_emb);
             } else {
                 dst.copy_from_slice(&tts_pad_emb);
             }
             if cid == -2 {
                 add_in_place(dst, ref_spk_emb.unwrap());
             } else {
-                talker_gf.dequant_row_f32("talker.codec_embd.weight", cid as usize, &mut ce)?;
+                tables.dequant_codec_row(cid as usize, &mut ce)?;
                 add_in_place(dst, &ce);
             }
             row += 1;
         }
 
         // Utterance text + codec_pad
-        let text_emb = project_text_ids(rt, talker_gf, talker, &ids[3..3 + n_text])?;
+        let text_emb = &all_emb[head_len * hidden..];
         for i in 0..n_text {
             let dst = &mut input_embed[row * hidden..(row + 1) * hidden];
             dst.copy_from_slice(&text_emb[i * hidden..(i + 1) * hidden]);
@@ -255,7 +229,7 @@ pub fn build_prompt(
         // tts_eos + codec_pad
         {
             let dst = &mut input_embed[row * hidden..(row + 1) * hidden];
-            dst.copy_from_slice(tts_eos_emb);
+            dst.copy_from_slice(&tts_eos_emb);
             add_in_place(dst, &codec_pad_emb);
             row += 1;
         }
@@ -278,49 +252,43 @@ pub fn build_prompt(
         t_ctx = head_len + codec_left_len + t_icl;
         input_embed = vec![0.0f32; t_ctx * hidden];
 
-        let mut head_ids = Vec::with_capacity(head_len);
-        head_ids.extend_from_slice(&instruct_ids);
-        head_ids.extend_from_slice(&ids[0..3]);
-        let head_emb = project_text_ids(rt, talker_gf, talker, &head_ids)?;
-        input_embed[0..head_len * hidden].copy_from_slice(&head_emb);
+        // Single batched text projection: [instruct_ids, ids[0..3], ref_text, utt_text]
+        let mut all_ids = Vec::with_capacity(head_len + n_ref_text + n_text);
+        all_ids.extend_from_slice(&instruct_ids);
+        all_ids.extend_from_slice(&ids[0..3]);
+        all_ids.extend_from_slice(&ref_ids[3..3 + n_ref_text]);
+        all_ids.extend_from_slice(&ids[3..3 + n_text]);
+        let all_emb = project_text_ids(rt, tables, talker, &all_ids)?;
+        input_embed[0..head_len * hidden].copy_from_slice(&all_emb[0..head_len * hidden]);
 
         let mut row = head_len;
         let mut ce = vec![0.0f32; hidden];
         for (i, &cid) in codec_left.iter().enumerate() {
             let dst = &mut input_embed[row * hidden..(row + 1) * hidden];
             if i == codec_left_len - 1 {
-                dst.copy_from_slice(tts_bos_emb);
+                dst.copy_from_slice(&tts_bos_emb);
             } else {
                 dst.copy_from_slice(&tts_pad_emb);
             }
             if cid == -2 {
                 add_in_place(dst, ref_spk_emb.unwrap());
             } else {
-                talker_gf.dequant_row_f32("talker.codec_embd.weight", cid as usize, &mut ce)?;
+                tables.dequant_codec_row(cid as usize, &mut ce)?;
                 add_in_place(dst, &ce);
             }
             row += 1;
         }
 
-        // Codec stream: [codec_bos, sum_k emb_k(ref_codes[k, t])]
+        // Codec stream: [codec_bos, sum_k emb_k(ref_codes[k, t])] (cached across repeated ref voice!)
         let mut codec_stream = vec![0.0f32; t_icl * hidden];
         codec_stream[0..hidden].copy_from_slice(&codec_bos_emb);
-        let ref_emb = sum_ref_codes_gpu(
-            rt,
-            &talker.codec_embd,
-            cp_codec_embds,
-            ref_codes_kt,
-            ref_t,
-            talker.num_code_groups,
-        )?;
+        let ref_emb = talker.get_or_compute_ref_emb(rt, cp_codec_embds, ref_codes_kt, ref_t)?;
         codec_stream[hidden..].copy_from_slice(&ref_emb);
 
         // Text stream: [ref_text, utt_text, tts_eos]
-        let mut text_ids = Vec::with_capacity(n_ref_text + n_text);
-        text_ids.extend_from_slice(&ref_ids[3..3 + n_ref_text]);
-        text_ids.extend_from_slice(&ids[3..3 + n_text]);
-        let mut text_stream = project_text_ids(rt, talker_gf, talker, &text_ids)?;
-        text_stream.extend_from_slice(tts_eos_emb);
+        let mut text_stream = Vec::with_capacity(text_lens_icl * hidden);
+        text_stream.extend_from_slice(&all_emb[head_len * hidden..]);
+        text_stream.extend_from_slice(&tts_eos_emb);
         debug_assert_eq!(text_stream.len(), text_lens_icl * hidden);
 
         if text_lens_icl >= t_icl {

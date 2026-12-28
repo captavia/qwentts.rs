@@ -75,6 +75,104 @@ pub struct PromptCache {
     pub codec_bos_emb: Vec<f32>,
 }
 
+struct TalkerPrefillWorkspace {
+    t_cap: usize,
+    attn_t_cap: usize,
+    norm: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    proj: CudaSlice<f32>,
+    res: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    qg: Option<CudaSlice<f16>>,
+    sc: Option<CudaSlice<f32>>,
+    pr: Option<CudaSlice<f16>>,
+    og: Option<CudaSlice<f32>>,
+}
+
+impl TalkerPrefillWorkspace {
+    fn new(rt: &CudaRuntime) -> Result<Self> {
+        let one_f32 = || unsafe { rt.stream.alloc::<f32>(1) };
+        Ok(Self {
+            t_cap: 0,
+            attn_t_cap: 0,
+            norm: one_f32()?,
+            q: one_f32()?,
+            k: one_f32()?,
+            v: one_f32()?,
+            attn: one_f32()?,
+            proj: one_f32()?,
+            res: one_f32()?,
+            gate: one_f32()?,
+            up: one_f32()?,
+            mid: one_f32()?,
+            qg: None,
+            sc: None,
+            pr: None,
+            og: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        rt: &CudaRuntime,
+        t_ctx: usize,
+        hidden: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter: usize,
+        use_wmma_attn: bool,
+        n_head_kv: usize,
+        group: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let shrink = self.t_cap > 256 && t_ctx <= 128;
+        if t_ctx > self.t_cap || shrink {
+            let cap = if shrink { 128 } else { t_ctx.max(64) };
+            self.norm = unsafe { rt.stream.alloc::<f32>(cap * hidden)? };
+            self.q = unsafe { rt.stream.alloc::<f32>(cap * q_dim)? };
+            self.k = unsafe { rt.stream.alloc::<f32>(cap * kv_dim)? };
+            self.v = unsafe { rt.stream.alloc::<f32>(cap * kv_dim)? };
+            self.attn = unsafe { rt.stream.alloc::<f32>(cap * q_dim)? };
+            self.proj = unsafe { rt.stream.alloc::<f32>(cap * hidden)? };
+            self.res = unsafe { rt.stream.alloc::<f32>(cap * hidden)? };
+            self.gate = unsafe { rt.stream.alloc::<f32>(cap * inter)? };
+            self.up = unsafe { rt.stream.alloc::<f32>(cap * inter)? };
+            self.mid = unsafe { rt.stream.alloc::<f32>(cap * inter)? };
+            self.t_cap = cap;
+        }
+        if use_wmma_attn {
+            let t_pad = (t_ctx + 31) & !31;
+            let shrink_attn = self.attn_t_cap > 256 && t_pad <= 128;
+            if t_pad > self.attn_t_cap || shrink_attn {
+                let acap = if shrink_attn { 128 } else { t_pad };
+                self.qg = Some(unsafe { rt.stream.alloc::<f16>(n_head_kv * group * acap * head_dim)? });
+                self.sc = Some(unsafe { rt.stream.alloc::<f32>(n_head_kv * group * acap * acap)? });
+                self.pr = Some(unsafe { rt.stream.alloc::<f16>(n_head_kv * group * acap * acap)? });
+                self.og = Some(unsafe { rt.stream.alloc::<f32>(n_head_kv * group * acap * head_dim)? });
+                self.attn_t_cap = acap;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fnv1a_i32_hash(data: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in data {
+        for b in x.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub struct TalkerModel {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -88,6 +186,7 @@ pub struct TalkerModel {
     pub rope_theta: f32,
     pub rms_eps: f32,
     pub max_seq_len: usize,
+    pub kv_cap: usize,
     pub model_type: String,
     pub model_size: String,
 
@@ -97,6 +196,7 @@ pub struct TalkerModel {
     pub speakers: Vec<SpeakerEntry>,
     pub gen_defaults: GenerationDefaults,
     pub prompt_cache: Option<PromptCache>,
+    ref_emb_cache: Option<(u64, usize, Vec<f32>)>,
 
     pub codec_embd: Q8SoaMatrix,
     pub codec_head: Q8SoaMatrix,
@@ -107,28 +207,40 @@ pub struct TalkerModel {
     pub text_proj_fc2_b: CudaSlice<f32>,
     pub layers: Vec<TalkerLayer>,
 
-    // F16 KV cache per layer: [n_head_kv, max_seq_len, head_dim]
+    // Dynamic F16 KV cache per layer: [n_head_kv, kv_cap, head_dim]
     pub k_cache: Vec<CudaSlice<f16>>,
     pub v_cache: Vec<CudaSlice<f16>>,
     pub kv_len: usize,
 
-    // Hidden bridge [hidden_size] passed to CodePredictor
-    pub hidden_bridge: CudaSlice<f32>,
+    // Precomputed NEOX RoPE tables: [max_seq_len, head_dim / 2]
+    d_rope_cos: CudaSlice<f32>,
+    d_rope_sin: CudaSlice<f32>,
 
-    // Fixed device buffers for CUDA Graph decode replay
+    // Hidden bridge [hidden_size] & step counter shared with CodePredictor
+    pub hidden_bridge: CudaSlice<f32>,
+    pub d_step: CudaSlice<i32>,
+    pub d_logits: CudaSlice<f32>,
+
+    // Fixed device buffers for zero-H2D CUDA Graph decode replay
     d_pos: CudaSlice<i32>,
+    d_t_trailing: CudaSlice<i32>,
+    d_trailing_text: CudaSlice<f32>,
+    trailing_cap_rows: usize,
+    d_tts_pad: CudaSlice<f32>,
     d_prev_codes: CudaSlice<i32>,
     d_overlay: CudaSlice<f32>,
     d_embed_qs_ptrs: Option<CudaSlice<u64>>,
     d_embed_ds_ptrs: Option<CudaSlice<u64>>,
     decode_graph: Option<CudaGraph>,
+    captured_codes_ptr: u64,
+    decode_graph_legacy: Option<CudaGraph>,
 
-    // Reusable decode buffers (T = 1)
+    // Reusable prefill & decode buffers
+    prefill_ws: TalkerPrefillWorkspace,
     d_x: CudaSlice<f32>,
     d_q: CudaSlice<f32>,
     d_k: CudaSlice<f32>,
     d_v: CudaSlice<f32>,
-    d_logits: CudaSlice<f32>,
 }
 
 impl TalkerModel {
@@ -216,7 +328,9 @@ impl TalkerModel {
         let mut layers = Vec::with_capacity(num_layers);
         let mut k_cache = Vec::with_capacity(num_layers);
         let mut v_cache = Vec::with_capacity(num_layers);
-        let kv_elems = n_head_kv * max_seq_len * head_dim;
+        // Start with dynamic initial KV capacity of 512 (saves 87.5% KV VRAM for normal utterances).
+        let kv_cap = 512usize.min(max_seq_len).max(32);
+        let kv_elems = n_head_kv * kv_cap * head_dim;
 
         for l in 0..num_layers {
             let p = format!("talker.blk.{l}");
@@ -237,8 +351,24 @@ impl TalkerModel {
             v_cache.push(rt.stream.alloc_zeros::<f16>(kv_elems)?);
         }
 
+        let half_d = head_dim / 2;
+        let mut rope_cos_h = vec![0.0f32; max_seq_len * half_d];
+        let mut rope_sin_h = vec![0.0f32; max_seq_len * half_d];
+        for pos in 0..max_seq_len {
+            for d in 0..half_d {
+                let freq = rope_theta.powf(-2.0 * (d as f32) / (head_dim as f32));
+                let angle = (pos as f32) * freq;
+                rope_cos_h[pos * half_d + d] = angle.cos();
+                rope_sin_h[pos * half_d + d] = angle.sin();
+            }
+        }
+        let d_rope_cos = rt.upload_f32(&rope_cos_h)?;
+        let d_rope_sin = rt.upload_f32(&rope_sin_h)?;
+
         let q_dim = n_head_q * head_dim;
         let kv_dim = n_head_kv * head_dim;
+        let trailing_cap_rows = 256usize;
+        let prefill_ws = TalkerPrefillWorkspace::new(rt)?;
 
         Ok(Self {
             hidden_size,
@@ -253,6 +383,7 @@ impl TalkerModel {
             rope_theta,
             rms_eps,
             max_seq_len,
+            kv_cap,
             model_type,
             model_size,
             codec_specials,
@@ -261,6 +392,7 @@ impl TalkerModel {
             speakers,
             gen_defaults,
             prompt_cache: None,
+            ref_emb_cache: None,
             codec_embd,
             codec_head,
             output_norm,
@@ -272,18 +404,28 @@ impl TalkerModel {
             k_cache,
             v_cache,
             kv_len: 0,
+            d_rope_cos,
+            d_rope_sin,
             hidden_bridge: rt.stream.alloc_zeros::<f32>(hidden_size)?,
+            d_step: rt.stream.alloc_zeros::<i32>(1)?,
+            d_logits: rt.stream.alloc_zeros::<f32>(vocab_size)?,
             d_pos: rt.stream.alloc_zeros::<i32>(1)?,
+            d_t_trailing: rt.stream.alloc_zeros::<i32>(1)?,
+            d_trailing_text: unsafe { rt.stream.alloc::<f32>(trailing_cap_rows * hidden_size)? },
+            trailing_cap_rows,
+            d_tts_pad: rt.stream.alloc_zeros::<f32>(hidden_size)?,
             d_prev_codes: rt.stream.alloc_zeros::<i32>(num_code_groups)?,
             d_overlay: rt.stream.alloc_zeros::<f32>(hidden_size)?,
             d_embed_qs_ptrs: None,
             d_embed_ds_ptrs: None,
             decode_graph: None,
+            captured_codes_ptr: 0,
+            decode_graph_legacy: None,
+            prefill_ws,
             d_x: rt.stream.alloc_zeros::<f32>(hidden_size)?,
             d_q: rt.stream.alloc_zeros::<f32>(q_dim)?,
             d_k: rt.stream.alloc_zeros::<f32>(kv_dim)?,
             d_v: rt.stream.alloc_zeros::<f32>(kv_dim)?,
-            d_logits: rt.stream.alloc_zeros::<f32>(vocab_size)?,
         })
     }
 
@@ -309,7 +451,33 @@ impl TalkerModel {
         self.d_embed_qs_ptrs = Some(rt.stream.clone_htod(&qs_host)?);
         self.d_embed_ds_ptrs = Some(rt.stream.clone_htod(&ds_host)?);
         self.decode_graph = None;
+        self.decode_graph_legacy = None;
         Ok(())
+    }
+
+    pub fn get_or_compute_ref_emb(
+        &mut self,
+        rt: &CudaRuntime,
+        cp_codec_embds: &[Q8SoaMatrix],
+        ref_codes_kt: &[i32],
+        ref_t: usize,
+    ) -> Result<Vec<f32>> {
+        let hash = fnv1a_i32_hash(ref_codes_kt);
+        if let Some((cached_hash, cached_t, ref cached_emb)) = self.ref_emb_cache {
+            if cached_hash == hash && cached_t == ref_t {
+                return Ok(cached_emb.clone());
+            }
+        }
+        let emb = ops::sum_ref_codes_batch(
+            rt,
+            &self.codec_embd,
+            cp_codec_embds,
+            ref_codes_kt,
+            ref_t,
+            self.num_code_groups,
+        )?;
+        self.ref_emb_cache = Some((hash, ref_t, emb.clone()));
+        Ok(emb)
     }
 
     /// Run text projection on GPU: text_embd rows [T, text_hidden] -> [T, hidden].
@@ -373,12 +541,13 @@ impl TalkerModel {
         Ok(())
     }
 
-    pub fn prefill(
+    /// Run prefill leaving logits on device (`self.d_logits`) and `hidden_bridge` ready.
+    pub fn prefill_device(
         &mut self,
         rt: &mut CudaRuntime,
         input_embed: &[f32],
         t_ctx: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         anyhow::ensure!(
             t_ctx <= self.max_seq_len,
             "prefill T_ctx={t_ctx} exceeds max_seq_len={}",
@@ -391,50 +560,72 @@ impl TalkerModel {
         let kv_dim = self.n_head_kv * self.head_dim;
         let inter = self.intermediate_size;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-
-        let mut x = rt.upload_f32(input_embed)?;
-        let mut norm = unsafe { rt.stream.alloc::<f32>(t_ctx * hidden)? };
-        let mut q = unsafe { rt.stream.alloc::<f32>(t_ctx * q_dim)? };
-        let mut k = unsafe { rt.stream.alloc::<f32>(t_ctx * kv_dim)? };
-        let mut v = unsafe { rt.stream.alloc::<f32>(t_ctx * kv_dim)? };
-        let mut attn = unsafe { rt.stream.alloc::<f32>(t_ctx * q_dim)? };
-        let mut proj = unsafe { rt.stream.alloc::<f32>(t_ctx * hidden)? };
-        let mut res = unsafe { rt.stream.alloc::<f32>(t_ctx * hidden)? };
-        let mut gate = unsafe { rt.stream.alloc::<f32>(t_ctx * inter)? };
-        let mut up = unsafe { rt.stream.alloc::<f32>(t_ctx * inter)? };
-        let mut mid = unsafe { rt.stream.alloc::<f32>(t_ctx * inter)? };
+        let group = self.n_head_q / self.n_head_kv;
 
         let use_f16_share = t_ctx > 2;
         let use_wmma_attn =
             t_ctx > 16 && t_ctx <= 1024 && self.n_head_q == 2 * self.n_head_kv;
-        let mut attn_bufs = if use_wmma_attn {
-            let group = self.n_head_q / self.n_head_kv;
-            let qg = unsafe { rt.stream.alloc::<f16>(self.n_head_kv * group * t_ctx * self.head_dim)? };
-            let sc = unsafe { rt.stream.alloc::<f32>(self.n_head_kv * group * t_ctx * t_ctx)? };
-            let pr = unsafe { rt.stream.alloc::<f16>(self.n_head_kv * group * t_ctx * t_ctx)? };
-            let og = unsafe { rt.stream.alloc::<f32>(self.n_head_kv * group * t_ctx * self.head_dim)? };
-            Some((qg, sc, pr, og))
-        } else {
-            None
-        };
+        let t_pad = (t_ctx + 31) & !31;
+        let needed = (t_ctx + 64)
+            .max(if use_wmma_attn { t_pad } else { 0 })
+            .min(self.max_seq_len.max(if use_wmma_attn { t_pad } else { 0 }));
+        let shrink_kv = self.kv_cap > 1024 && needed <= 512;
+        if needed > self.kv_cap || shrink_kv {
+            let new_cap = if needed <= 512 {
+                512.min(self.max_seq_len).max(if use_wmma_attn { t_pad } else { 32 })
+            } else {
+                needed
+                    .next_power_of_two()
+                    .min(self.max_seq_len)
+                    .max(if use_wmma_attn { t_pad } else { 32 })
+            };
+            self.k_cache.clear();
+            self.v_cache.clear();
+            let kv_elems = self.n_head_kv * new_cap * self.head_dim;
+            for _ in 0..self.num_layers {
+                self.k_cache.push(rt.stream.alloc_zeros::<f16>(kv_elems)?);
+                self.v_cache.push(rt.stream.alloc_zeros::<f16>(kv_elems)?);
+            }
+            self.kv_cap = new_cap;
+            self.decode_graph = None;
+            self.decode_graph_legacy = None;
+        }
+
+        let max_dim = self.intermediate_size.max(q_dim).max(hidden);
+        rt.ensure_q8_1_scratch(1, max_dim)?;
+        self.prefill_ws.ensure(
+            rt,
+            t_ctx,
+            hidden,
+            q_dim,
+            kv_dim,
+            inter,
+            use_wmma_attn,
+            self.n_head_kv,
+            group,
+            self.head_dim,
+        )?;
+
+        let mut x = rt.upload_f32(input_embed)?;
+        let ws = &mut self.prefill_ws;
 
         for l in 0..self.num_layers {
             let layer = &self.layers[l];
-            ops::rms_norm_f32(rt, &x, &layer.attn_norm, &mut norm, t_ctx, hidden, self.rms_eps)?;
+            ops::rms_norm_f32(rt, &x, &layer.attn_norm, &mut ws.norm, t_ctx, hidden, self.rms_eps)?;
             if use_f16_share {
-                ops::cast_x_to_f16_scratch(rt, &norm, t_ctx * hidden)?;
-                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_q, None, &mut q, t_ctx)?;
-                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_k, None, &mut k, t_ctx)?;
-                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_v, None, &mut v, t_ctx)?;
+                ops::cast_x_to_f16_scratch(rt, &ws.norm, t_ctx * hidden)?;
+                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_q, None, &mut ws.q, t_ctx)?;
+                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_k, None, &mut ws.k, t_ctx)?;
+                ops::linear_q8_soa_from_f16_x(rt, &layer.attn_v, None, &mut ws.v, t_ctx)?;
             } else {
-                ops::linear_q8_soa(rt, &layer.attn_q, &norm, None, &mut q, t_ctx)?;
-                ops::linear_q8_soa(rt, &layer.attn_k, &norm, None, &mut k, t_ctx)?;
-                ops::linear_q8_soa(rt, &layer.attn_v, &norm, None, &mut v, t_ctx)?;
+                ops::linear_q8_soa(rt, &layer.attn_q, &ws.norm, None, &mut ws.q, t_ctx)?;
+                ops::linear_q8_soa(rt, &layer.attn_k, &ws.norm, None, &mut ws.k, t_ctx)?;
+                ops::linear_q8_soa(rt, &layer.attn_v, &ws.norm, None, &mut ws.v, t_ctx)?;
             }
             ops::qk_norm_rope_neox_f32(
                 rt,
-                &mut q,
-                &mut k,
+                &mut ws.q,
+                &mut ws.k,
                 Some(&layer.attn_q_norm),
                 Some(&layer.attn_k_norm),
                 t_ctx,
@@ -447,73 +638,73 @@ impl TalkerModel {
             )?;
             ops::kv_cache_write_f16(
                 rt,
-                &k,
-                &v,
+                &ws.k,
+                &ws.v,
                 &mut self.k_cache[l],
                 &mut self.v_cache[l],
                 t_ctx,
                 self.n_head_kv,
                 self.head_dim,
                 0,
-                self.max_seq_len,
+                self.kv_cap,
             )?;
-            if let Some((ref mut qg, ref mut sc, ref mut pr, ref mut og)) = attn_bufs {
+            if use_wmma_attn {
                 ops::gqa_attention_prefill_wmma(
                     rt,
-                    &q,
+                    &ws.q,
                     &self.k_cache[l],
                     &self.v_cache[l],
-                    &mut attn,
-                    qg,
-                    sc,
-                    pr,
-                    og,
+                    &mut ws.attn,
+                    ws.qg.as_mut().unwrap(),
+                    ws.sc.as_mut().unwrap(),
+                    ws.pr.as_mut().unwrap(),
+                    ws.og.as_mut().unwrap(),
                     t_ctx,
                     self.n_head_q,
                     self.n_head_kv,
                     self.head_dim,
-                    self.max_seq_len,
+                    self.kv_cap,
                     scale,
                 )?;
             } else {
                 ops::gqa_attention_prefill_f16kv(
                     rt,
-                    &q,
+                    &ws.q,
                     &self.k_cache[l],
                     &self.v_cache[l],
-                    &mut attn,
+                    &mut ws.attn,
                     t_ctx,
                     self.n_head_q,
                     self.n_head_kv,
                     0,
-                    self.max_seq_len,
+                    self.kv_cap,
                     scale,
                 )?;
             }
-            ops::linear_q8_soa(rt, &layer.attn_output, &attn, None, &mut proj, t_ctx)?;
-            ops::add_f32(rt, &x, &proj, &mut res, t_ctx * hidden)?;
-            std::mem::swap(&mut x, &mut res);
+            ops::linear_q8_soa(rt, &layer.attn_output, &ws.attn, None, &mut ws.proj, t_ctx)?;
+            ops::add_f32(rt, &x, &ws.proj, &mut ws.res, t_ctx * hidden)?;
+            std::mem::swap(&mut x, &mut ws.res);
 
-            ops::rms_norm_f32(rt, &x, &layer.ffn_norm, &mut norm, t_ctx, hidden, self.rms_eps)?;
+            ops::rms_norm_f32(rt, &x, &layer.ffn_norm, &mut ws.norm, t_ctx, hidden, self.rms_eps)?;
             if use_f16_share {
-                ops::cast_x_to_f16_scratch(rt, &norm, t_ctx * hidden)?;
-                ops::linear_q8_soa_from_f16_x(rt, &layer.ffn_gate, None, &mut gate, t_ctx)?;
-                ops::linear_q8_soa_from_f16_x(rt, &layer.ffn_up, None, &mut up, t_ctx)?;
+                ops::cast_x_to_f16_scratch(rt, &ws.norm, t_ctx * hidden)?;
+                ops::linear_q8_soa_from_f16_x(rt, &layer.ffn_gate, None, &mut ws.gate, t_ctx)?;
+                ops::linear_q8_soa_from_f16_x(rt, &layer.ffn_up, None, &mut ws.up, t_ctx)?;
             } else {
-                ops::linear_q8_soa(rt, &layer.ffn_gate, &norm, None, &mut gate, t_ctx)?;
-                ops::linear_q8_soa(rt, &layer.ffn_up, &norm, None, &mut up, t_ctx)?;
+                ops::linear_q8_soa(rt, &layer.ffn_gate, &ws.norm, None, &mut ws.gate, t_ctx)?;
+                ops::linear_q8_soa(rt, &layer.ffn_up, &ws.norm, None, &mut ws.up, t_ctx)?;
             }
-            ops::swiglu_f32(rt, &gate, &up, &mut mid, t_ctx * inter)?;
-            ops::linear_q8_soa(rt, &layer.ffn_down, &mid, None, &mut proj, t_ctx)?;
-            ops::add_f32(rt, &x, &proj, &mut res, t_ctx * hidden)?;
-            std::mem::swap(&mut x, &mut res);
+            ops::swiglu_f32(rt, &ws.gate, &ws.up, &mut ws.mid, t_ctx * inter)?;
+            ops::linear_q8_soa(rt, &layer.ffn_down, &ws.mid, None, &mut ws.proj, t_ctx)?;
+            ops::add_f32(rt, &x, &ws.proj, &mut ws.res, t_ctx * hidden)?;
+            std::mem::swap(&mut x, &mut ws.res);
         }
 
-        // Final norm on last token only -> hidden_bridge -> codec_head
+        // Final norm on last token only -> fused hidden_bridge (F32) + q8_1 -> codec_head
         let last_off = (t_ctx - 1) * hidden;
         let last_in = x.slice(last_off..last_off + hidden);
         rt.stream.memcpy_dtod(&last_in, &mut self.d_x)?;
-        ops::rms_norm_f32(
+        ops::rms_norm_quantize_q8_1_with_f32_out(
             rt,
             &self.d_x,
             &self.output_norm,
@@ -522,35 +713,98 @@ impl TalkerModel {
             hidden,
             self.rms_eps,
         )?;
-        ops::linear_q8_soa(
-            rt,
-            &self.codec_head,
-            &self.hidden_bridge,
-            None,
-            &mut self.d_logits,
-            1,
-        )?;
+        ops::gemv_q8_soa_from_q8_1(rt, &self.codec_head, None, &mut self.d_logits, 1)?;
 
         self.kv_len = t_ctx;
+        Ok(())
+    }
+
+    pub fn prefill(
+        &mut self,
+        rt: &mut CudaRuntime,
+        input_embed: &[f32],
+        t_ctx: usize,
+    ) -> Result<Vec<f32>> {
+        self.prefill_device(rt, input_embed, t_ctx)?;
         Ok(rt.stream.clone_dtoh(&self.d_logits)?)
     }
 
-    fn record_decode_step(&mut self, rt: &mut CudaRuntime) -> Result<()> {
+    /// Upload per-utterance decode overlays and reset device counters (`d_pos`, `d_step`).
+    pub fn prepare_decode_utterance(
+        &mut self,
+        rt: &CudaRuntime,
+        trailing_text_hidden: &[f32],
+        t_trailing: usize,
+        tts_pad_embed: &[f32],
+    ) -> Result<()> {
+        let hidden = self.hidden_size;
+        if t_trailing > self.trailing_cap_rows {
+            let new_cap = t_trailing.next_power_of_two();
+            self.d_trailing_text = unsafe { rt.stream.alloc::<f32>(new_cap * hidden)? };
+            self.trailing_cap_rows = new_cap;
+            self.decode_graph = None;
+        }
+        if t_trailing > 0 {
+            let mut dst = self.d_trailing_text.slice_mut(0..t_trailing * hidden);
+            rt.stream.memcpy_htod(trailing_text_hidden, &mut dst)?;
+        }
+        rt.stream.memcpy_htod(tts_pad_embed, &mut self.d_tts_pad)?;
+        rt.stream.memcpy_htod(&[self.kv_len as i32], &mut self.d_pos)?;
+        rt.stream.memcpy_htod(&[0i32], &mut self.d_step)?;
+        rt.stream.memcpy_htod(&[t_trailing as i32], &mut self.d_t_trailing)?;
+        Ok(())
+    }
+
+    /// Grow KV cache layer-by-layer (tiny peak overhead) when `kv_len >= kv_cap`.
+    fn grow_kv_cache_if_needed(&mut self, rt: &CudaRuntime) -> Result<()> {
+        if self.kv_len < self.kv_cap {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.kv_len < self.max_seq_len,
+            "KV cache full (kv_len={}, max_seq_len={})",
+            self.kv_len,
+            self.max_seq_len
+        );
+        let old_cap = self.kv_cap;
+        let new_cap = (old_cap * 2).min(self.max_seq_len);
+        let kv_elems = self.n_head_kv * new_cap * self.head_dim;
+        for l in 0..self.num_layers {
+            let mut new_k = rt.stream.alloc_zeros::<f16>(kv_elems)?;
+            ops::kv_cache_realloc_copy_f16(
+                rt,
+                &self.k_cache[l],
+                &mut new_k,
+                self.n_head_kv,
+                self.kv_len,
+                self.head_dim,
+                old_cap,
+                new_cap,
+            )?;
+            self.k_cache[l] = new_k;
+
+            let mut new_v = rt.stream.alloc_zeros::<f16>(kv_elems)?;
+            ops::kv_cache_realloc_copy_f16(
+                rt,
+                &self.v_cache[l],
+                &mut new_v,
+                self.n_head_kv,
+                self.kv_len,
+                self.head_dim,
+                old_cap,
+                new_cap,
+            )?;
+            self.v_cache[l] = new_v;
+        }
+        self.kv_cap = new_cap;
+        self.decode_graph = None;
+        self.decode_graph_legacy = None;
+        Ok(())
+    }
+
+    fn record_decode_layers(&mut self, rt: &mut CudaRuntime) -> Result<()> {
         let hidden = self.hidden_size;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-
-        let qs_ptrs = self.d_embed_qs_ptrs.as_ref().expect("register_cp_embeddings not called");
-        let ds_ptrs = self.d_embed_ds_ptrs.as_ref().expect("register_cp_embeddings not called");
-
-        ops::compose_talker_embed_16(
-            rt,
-            qs_ptrs,
-            ds_ptrs,
-            &self.d_prev_codes,
-            &self.d_overlay,
-            &mut self.d_x,
-            hidden,
-        )?;
 
         for l in 0..self.num_layers {
             let layer = &self.layers[l];
@@ -564,24 +818,45 @@ impl TalkerModel {
                 &mut self.d_k,
                 &mut self.d_v,
             )?;
-            ops::qk_norm_rope_kv_write_decode_f16(
-                rt,
-                &mut self.d_q,
-                &self.d_k,
-                &self.d_v,
-                &layer.attn_q_norm,
-                &layer.attn_k_norm,
-                &mut self.k_cache[l],
-                &mut self.v_cache[l],
-                self.n_head_q,
-                self.n_head_kv,
-                self.head_dim,
-                Some(&self.d_pos),
-                0,
-                self.max_seq_len,
-                self.rope_theta,
-                self.rms_eps,
-            )?;
+            if self.head_dim == 128 {
+                ops::qk_norm_rope_table_kv_write_decode_f16(
+                    rt,
+                    &mut self.d_q,
+                    &self.d_k,
+                    &self.d_v,
+                    &layer.attn_q_norm,
+                    &layer.attn_k_norm,
+                    &self.d_rope_cos,
+                    &self.d_rope_sin,
+                    &mut self.k_cache[l],
+                    &mut self.v_cache[l],
+                    self.n_head_q,
+                    self.n_head_kv,
+                    Some(&self.d_pos),
+                    0,
+                    self.kv_cap,
+                    self.rms_eps,
+                )?;
+            } else {
+                ops::qk_norm_rope_kv_write_decode_f16(
+                    rt,
+                    &mut self.d_q,
+                    &self.d_k,
+                    &self.d_v,
+                    &layer.attn_q_norm,
+                    &layer.attn_k_norm,
+                    &mut self.k_cache[l],
+                    &mut self.v_cache[l],
+                    self.n_head_q,
+                    self.n_head_kv,
+                    self.head_dim,
+                    Some(&self.d_pos),
+                    0,
+                    self.kv_cap,
+                    self.rope_theta,
+                    self.rms_eps,
+                )?;
+            }
             ops::gqa_attention_decode_splitk_f16kv_to_q8_soa(
                 rt,
                 &self.d_q,
@@ -592,7 +867,7 @@ impl TalkerModel {
                 8,
                 Some(&self.d_pos),
                 0,
-                self.max_seq_len,
+                self.kv_cap,
                 scale,
             )?;
             ops::gemv_q8_soa_n1_add_from_q8_1(rt, &layer.attn_output, &mut self.d_x)?;
@@ -602,7 +877,8 @@ impl TalkerModel {
             ops::gemv_q8_soa_n1_add_from_q8_1_b(rt, &layer.ffn_down, &mut self.d_x)?;
         }
 
-        ops::rms_norm_f32(
+        // Single-kernel RMSNorm -> hidden_bridge (F32) + q8_1 scratch -> codec_head
+        ops::rms_norm_quantize_q8_1_with_f32_out(
             rt,
             &self.d_x,
             &self.output_norm,
@@ -611,9 +887,100 @@ impl TalkerModel {
             hidden,
             self.rms_eps,
         )?;
-        ops::quantize_into_scratch(rt, &self.hidden_bridge, hidden, 1)?;
         ops::gemv_q8_soa_from_q8_1(rt, &self.codec_head, None, &mut self.d_logits, 1)?;
         Ok(())
+    }
+
+    fn record_decode_step_async(
+        &mut self,
+        rt: &mut CudaRuntime,
+        codes16_dev: &CudaSlice<i32>,
+    ) -> Result<()> {
+        let hidden = self.hidden_size;
+        let qs_ptrs = self
+            .d_embed_qs_ptrs
+            .as_ref()
+            .expect("register_cp_embeddings not called");
+        let ds_ptrs = self
+            .d_embed_ds_ptrs
+            .as_ref()
+            .expect("register_cp_embeddings not called");
+
+        ops::compose_talker_embed_16_indexed(
+            rt,
+            qs_ptrs,
+            ds_ptrs,
+            codes16_dev,
+            &self.d_trailing_text,
+            &self.d_tts_pad,
+            &self.d_step,
+            &self.d_t_trailing,
+            &mut self.d_x,
+            hidden,
+        )?;
+        self.record_decode_layers(rt)?;
+        ops::advance_decode_counters(rt, &mut self.d_pos, &mut self.d_step)?;
+        Ok(())
+    }
+
+    /// Zero-H2D, zero-D2H asynchronous Talker decode step consuming `code_predictor.d_codes` on GPU.
+    pub fn launch_decode_step_async(
+        &mut self,
+        rt: &mut CudaRuntime,
+        codes16_dev: &CudaSlice<i32>,
+        cp_codec_embds: &[Q8SoaMatrix],
+    ) -> Result<()> {
+        self.grow_kv_cache_if_needed(rt)?;
+        if self.d_embed_qs_ptrs.is_none() {
+            self.register_cp_embeddings(rt, cp_codec_embds)?;
+        }
+        let codes_ptr = {
+            let (p, _g) = codes16_dev.device_ptr(&rt.stream);
+            p
+        };
+        if self.decode_graph.is_none() || self.captured_codes_ptr != codes_ptr {
+            let max_dim = self
+                .intermediate_size
+                .max(self.n_head_q * self.head_dim)
+                .max(self.hidden_size);
+            rt.ensure_q8_1_scratch(1, max_dim)?;
+            rt.stream.begin_capture(
+                cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )?;
+            let res = self.record_decode_step_async(rt, codes16_dev);
+            let graph = rt
+                .stream
+                .end_capture(cuda_sys::CUgraphInstantiate_flags(0))?;
+            res?;
+            if let Some(ref g) = graph {
+                g.upload()?;
+            }
+            self.decode_graph = graph;
+            self.captured_codes_ptr = codes_ptr;
+        }
+        self.decode_graph
+            .as_ref()
+            .expect("decode_graph captured")
+            .launch()?;
+        self.kv_len += 1;
+        Ok(())
+    }
+
+    fn record_decode_step(&mut self, rt: &mut CudaRuntime) -> Result<()> {
+        let hidden = self.hidden_size;
+        let qs_ptrs = self.d_embed_qs_ptrs.as_ref().expect("register_cp_embeddings not called");
+        let ds_ptrs = self.d_embed_ds_ptrs.as_ref().expect("register_cp_embeddings not called");
+
+        ops::compose_talker_embed_16(
+            rt,
+            qs_ptrs,
+            ds_ptrs,
+            &self.d_prev_codes,
+            &self.d_overlay,
+            &mut self.d_x,
+            hidden,
+        )?;
+        self.record_decode_layers(rt)
     }
 
     pub fn decode_step(
@@ -623,12 +990,7 @@ impl TalkerModel {
         cp_codec_embds: &[Q8SoaMatrix],
         overlay_f32: &[f32],
     ) -> Result<Vec<f32>> {
-        anyhow::ensure!(
-            self.kv_len < self.max_seq_len,
-            "KV cache full (kv_len={}, max_seq_len={})",
-            self.kv_len,
-            self.max_seq_len
-        );
+        self.grow_kv_cache_if_needed(rt)?;
         if self.d_embed_qs_ptrs.is_none() {
             self.register_cp_embeddings(rt, cp_codec_embds)?;
         }
@@ -640,10 +1002,15 @@ impl TalkerModel {
         rt.stream.memcpy_htod(prev_codes, &mut self.d_prev_codes)?;
         rt.stream.memcpy_htod(overlay_f32, &mut self.d_overlay)?;
 
-        if self.decode_graph.is_none() {
-            let max_dim = self.intermediate_size.max(self.n_head_q * self.head_dim).max(self.hidden_size);
+        if self.decode_graph_legacy.is_none() {
+            let max_dim = self
+                .intermediate_size
+                .max(self.n_head_q * self.head_dim)
+                .max(self.hidden_size);
             rt.ensure_q8_1_scratch(1, max_dim)?;
-            rt.stream.begin_capture(cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            rt.stream.begin_capture(
+                cuda_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )?;
             let res = self.record_decode_step(rt);
             let graph = rt
                 .stream
@@ -652,12 +1019,12 @@ impl TalkerModel {
             if let Some(ref g) = graph {
                 g.upload()?;
             }
-            self.decode_graph = graph;
+            self.decode_graph_legacy = graph;
         }
 
-        self.decode_graph
+        self.decode_graph_legacy
             .as_ref()
-            .expect("decode_graph captured")
+            .expect("decode_graph_legacy captured")
             .launch()?;
 
         self.kv_len = seq_len;

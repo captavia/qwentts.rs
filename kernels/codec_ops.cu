@@ -304,6 +304,7 @@ extern "C" __global__ void dwconv1d_causal_k7_hist_f32(
 }
 
 // Standard LayerNorm: 1 block (256 threads) per row.
+// Single-pass float4 register-cached fast path for dim <= 4096 and dim % 4 == 0.
 extern "C" __global__ void layer_norm_f32(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -323,6 +324,80 @@ extern "C" __global__ void layer_norm_f32(
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int num_warps = blockDim.x >> 5;
+
+    if ((dim & 3) == 0 && dim <= 4096 &&
+        ((reinterpret_cast<uintptr_t>(xr) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(b) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(yr) & 15) == 0)) {
+        const int dim4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        float4 rv[4];
+        float sum = 0.0f;
+        int n_it = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = threadIdx.x + j * blockDim.x;
+            if (idx < dim4) {
+                const float4 v = x4[idx];
+                rv[j] = v;
+                sum += v.x + v.y + v.z + v.w;
+                n_it = j + 1;
+            }
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) smem[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < num_warps) ? smem[lane] : 0.0f;
+            tot = warp_reduce_sum(tot);
+            if (lane == 0) smem[0] = tot / static_cast<float>(dim);
+        }
+        __syncthreads();
+        const float mean = smem[0];
+
+        float var_sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < n_it) {
+                const float d0 = rv[j].x - mean;
+                const float d1 = rv[j].y - mean;
+                const float d2 = rv[j].z - mean;
+                const float d3 = rv[j].w - mean;
+                rv[j] = make_float4(d0, d1, d2, d3);
+                var_sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+            }
+        }
+        var_sum = warp_reduce_sum(var_sum);
+        if (lane == 0) smem[wid] = var_sum;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < num_warps) ? smem[lane] : 0.0f;
+            tot = warp_reduce_sum(tot);
+            if (lane == 0) smem[0] = rsqrtf(tot / static_cast<float>(dim) + eps);
+        }
+        __syncthreads();
+        const float inv_std = smem[0];
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < n_it) {
+                const int idx = threadIdx.x + j * blockDim.x;
+                const float4 wv = w4[idx];
+                const float4 bv = b4[idx];
+                y4[idx] = make_float4(
+                    rv[j].x * inv_std * wv.x + bv.x,
+                    rv[j].y * inv_std * wv.y + bv.y,
+                    rv[j].z * inv_std * wv.z + bv.z,
+                    rv[j].w * inv_std * wv.w + bv.w
+                );
+            }
+        }
+        return;
+    }
 
     float sum = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -481,5 +556,121 @@ extern "C" __global__ void gelu_erf_f32(float* __restrict__ x, int n) {
     for (; i < static_cast<size_t>(n); i += stride) {
         const float v = x[i];
         x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    }
+}
+
+// GPU FP16 RVQ codebook gather + FP32 accumulate -> FP16 [T, dim].
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void rvq_gather_sum_f16(
+    const half* __restrict__ codebooks_f16,
+    const int32_t* __restrict__ codes_kt,
+    half* __restrict__ out_tc_f16,
+    int num_q,
+    int cb_size,
+    int T,
+    int dim
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const size_t cb_plane = static_cast<size_t>(cb_size) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int q = 0; q < num_q; ++q) {
+            const int code = codes_kt[static_cast<size_t>(q) * T + t];
+            acc += __half2float(codebooks_f16[static_cast<size_t>(q) * cb_plane + static_cast<size_t>(code) * dim + d]);
+        }
+        out_tc_f16[static_cast<size_t>(t) * dim + d] = __float2half(acc);
+    }
+}
+
+// Dedicated causal Conv1d for OC == 1, K == 7, dilation == 1 with optional history & fused clamp.
+// Preloads IC * 7 weights into dynamic shared memory (96 * 7 * 4 = 2688 bytes).
+// Eliminates ~82.5 MB im2col buffer and 98.4% wasted WMMA columns on dac_post.
+extern "C" __global__ void conv1d_oc1_k7_hist_clamp_f32(
+    const float* __restrict__ hist_ct,
+    const float* __restrict__ x_ct,
+    const half* __restrict__ w_f16,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int IC,
+    int hist_len,
+    int T,
+    float lo,
+    float hi
+) {
+    extern __shared__ float sw[];
+    const int n_w = IC * 7;
+    for (int i = threadIdx.x; i < n_w; i += blockDim.x) {
+        sw[i] = __half2float(w_f16[i]);
+    }
+    __syncthreads();
+
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+
+    float acc = bias ? bias[0] : 0.0f;
+    for (int ic = 0; ic < IC; ++ic) {
+        const float* xc = x_ct + static_cast<size_t>(ic) * T;
+        const float* hc = hist_ct ? (hist_ct + static_cast<size_t>(ic) * hist_len) : nullptr;
+        const float* wi = sw + ic * 7;
+#pragma unroll
+        for (int k = 0; k < 7; ++k) {
+            const int src_t = t - (6 - k);
+            if (src_t >= 0) {
+                acc += xc[src_t] * wi[k];
+            } else if (hc != nullptr && hist_len + src_t >= 0) {
+                acc += hc[hist_len + src_t] * wi[k];
+            }
+        }
+    }
+    y[t] = fminf(fmaxf(acc, lo), hi);
+}
+
+// Padded channel-major F32->F16 helpers (ld_out multiple of 8 => 100% cp.async in TransConv1d GEMM).
+extern "C" __global__ void concat_prev1_ct_f32_to_f16_padded(
+    const float* __restrict__ prev1_ct,
+    const float* __restrict__ x_ct,
+    half* __restrict__ dst_f16,
+    int IC,
+    int T_in,
+    int T_x_len,
+    int ld_out
+) {
+    const int t_valid = T_x_len + 1;
+    const size_t total = static_cast<size_t>(IC) * static_cast<size_t>(ld_out);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        const int ic = static_cast<int>(idx / ld_out);
+        const int col = static_cast<int>(idx - static_cast<size_t>(ic) * ld_out);
+        float val = 0.0f;
+        if (col == 0) {
+            val = prev1_ct[ic];
+        } else if (col < t_valid) {
+            val = x_ct[static_cast<size_t>(ic) * T_in + (col - 1)];
+        }
+        dst_f16[idx] = __float2half(val);
+    }
+}
+
+extern "C" __global__ void copy_ct_f32_to_f16_padded(
+    const float* __restrict__ x_ct,
+    half* __restrict__ dst_f16,
+    int IC,
+    int T_in,
+    int t_start,
+    int t_len,
+    int ld_out
+) {
+    const size_t total = static_cast<size_t>(IC) * static_cast<size_t>(ld_out);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        const int ic = static_cast<int>(idx / ld_out);
+        const int col = static_cast<int>(idx - static_cast<size_t>(ic) * ld_out);
+        const float val = (col < t_len)
+            ? x_ct[static_cast<size_t>(ic) * T_in + t_start + col]
+            : 0.0f;
+        dst_f16[idx] = __float2half(val);
     }
 }
