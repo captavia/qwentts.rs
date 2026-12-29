@@ -6,3 +6,5 @@ tui-overview.png
 *.rvq
 *.spk
 .DS_Store
+qwentts-rs.toml
+qwentts-rs.history.json

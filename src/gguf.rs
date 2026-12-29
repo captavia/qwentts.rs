@@ -3,7 +3,7 @@ use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlType {
@@ -612,5 +612,235 @@ impl TalkerCpuTables {
         let rb = self.codec_dtype.row_bytes(self.codec_ne0)?;
         let start = row_idx * rb;
         dequant_slice_to_f32(self.codec_dtype, &self.codec_bytes[start..start + rb], dst)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GgufKind {
+    Talker {
+        model_size: String,
+        model_type: String,
+    },
+    Codec,
+    Other(String),
+}
+
+impl GgufKind {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Talker {
+                model_size,
+                model_type,
+            } => {
+                let mut parts = vec!["Talker".to_string()];
+                if !model_size.is_empty() {
+                    parts.push(model_size.clone());
+                }
+                if !model_type.is_empty() {
+                    parts.push(model_type.clone());
+                }
+                parts.join(" ")
+            }
+            Self::Codec => "Codec".to_string(),
+            Self::Other(arch) if arch.is_empty() => "Other".to_string(),
+            Self::Other(arch) => format!("Other:{arch}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredGguf {
+    pub path: PathBuf,
+    pub kind: GgufKind,
+    pub size_bytes: u64,
+}
+
+fn inspect_gguf_bytes(data: &[u8], display_name: &str) -> Result<GgufKind> {
+    let mut cur = Cursor::new(data);
+    let magic = cur.take(4)?;
+    if magic != b"GGUF" {
+        bail!("invalid GGUF magic in {display_name}: {magic:?}");
+    }
+    let version = cur.read_u32()?;
+    if version != 2 && version != 3 {
+        bail!("unsupported GGUF version {version} in {display_name}");
+    }
+    let _n_tensors = cur.read_u64()?;
+    let n_kv = cur.read_u64()? as usize;
+
+    let mut metadata = HashMap::with_capacity(n_kv.min(256));
+    for _ in 0..n_kv {
+        let key = cur.read_string()?;
+        let vt = cur.read_u32()?;
+        let val = cur.read_value(vt)?;
+        // Keep only the metadata keys we need for classification.
+        if matches!(
+            key.as_str(),
+            "general.architecture"
+                | "qwen3-tts.model_size"
+                | "qwen3-tts.model_type"
+                | "qwen3-tts-tokenizer.decoder.num_quantizers"
+        ) {
+            metadata.insert(key, val);
+        }
+    }
+
+    let arch = match metadata.get("general.architecture") {
+        Some(MetadataValue::String(s)) => s.as_str(),
+        _ => "",
+    };
+
+    if arch == "qwen3-tts" {
+        let model_size = match metadata.get("qwen3-tts.model_size") {
+            Some(MetadataValue::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let model_type = match metadata.get("qwen3-tts.model_type") {
+            Some(MetadataValue::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        Ok(GgufKind::Talker {
+            model_size,
+            model_type,
+        })
+    } else if arch == "qwen3-tts-tokenizer"
+        || metadata.contains_key("qwen3-tts-tokenizer.decoder.num_quantizers")
+    {
+        Ok(GgufKind::Codec)
+    } else {
+        Ok(GgufKind::Other(arch.to_string()))
+    }
+}
+
+/// Inspect ONLY GGUF header + metadata KV (skipping tensor table) to classify model files quickly
+/// without failing on unsupported quantization dtypes from unrelated models in the same directory.
+pub fn inspect_gguf_kind(path: impl AsRef<Path>) -> Result<GgufKind> {
+    let path = path.as_ref();
+    let file = File::open(path)
+        .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+    let mmap = unsafe { Mmap::map(&file) }
+        .with_context(|| format!("failed to mmap GGUF file {}", path.display()))?;
+    inspect_gguf_bytes(&mmap, &path.display().to_string())
+}
+
+/// Scan a directory (non-recursively) for `.gguf` files, sorted Talker -> Codec -> Other.
+pub fn scan_gguf_dir(dir: impl AsRef<Path>) -> Vec<DiscoveredGguf> {
+    let dir = dir.as_ref();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if !is_gguf {
+            continue;
+        }
+        let Ok(kind) = inspect_gguf_kind(&path) else {
+            continue;
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(DiscoveredGguf {
+            path,
+            kind,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| {
+        let rank = |k: &GgufKind| match k {
+            GgufKind::Talker { .. } => 0u8,
+            GgufKind::Codec => 1u8,
+            GgufKind::Other(_) => 2u8,
+        };
+        rank(&a.kind)
+            .cmp(&rank(&b.kind))
+            .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_fake_gguf(kvs: &[(&str, MetadataValue)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        // Deliberately claim 999 tensors with NO tensor table to ensure metadata-only parsing.
+        buf.extend_from_slice(&999u64.to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            push_str(&mut buf, k);
+            match v {
+                MetadataValue::String(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut buf, s);
+                }
+                MetadataValue::U32(x) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn inspect_gguf_classifies_without_tensor_table() {
+        let talker = build_fake_gguf(&[
+            ("general.architecture", MetadataValue::String("qwen3-tts".into())),
+            ("qwen3-tts.model_size", MetadataValue::String("0.6b".into())),
+            ("qwen3-tts.model_type", MetadataValue::String("base".into())),
+        ]);
+        assert_eq!(
+            inspect_gguf_bytes(&talker, "talker.gguf").unwrap(),
+            GgufKind::Talker {
+                model_size: "0.6b".into(),
+                model_type: "base".into(),
+            }
+        );
+
+        let codec_by_arch = build_fake_gguf(&[(
+            "general.architecture",
+            MetadataValue::String("qwen3-tts-tokenizer".into()),
+        )]);
+        assert_eq!(
+            inspect_gguf_bytes(&codec_by_arch, "codec.gguf").unwrap(),
+            GgufKind::Codec
+        );
+
+        let codec_by_key = build_fake_gguf(&[
+            ("general.architecture", MetadataValue::String("custom".into())),
+            (
+                "qwen3-tts-tokenizer.decoder.num_quantizers",
+                MetadataValue::U32(16),
+            ),
+        ]);
+        assert_eq!(
+            inspect_gguf_bytes(&codec_by_key, "codec2.gguf").unwrap(),
+            GgufKind::Codec
+        );
+
+        let other = build_fake_gguf(&[(
+            "general.architecture",
+            MetadataValue::String("llama".into()),
+        )]);
+        assert_eq!(
+            inspect_gguf_bytes(&other, "llama.gguf").unwrap(),
+            GgufKind::Other("llama".into())
+        );
     }
 }

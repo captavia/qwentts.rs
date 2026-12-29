@@ -632,4 +632,69 @@ impl TtsEngine {
         };
         Ok(stats)
     }
+
+    /// Extract speaker embedding and RVQ codes from a WAV file using the engine's existing CUDA runtime.
+    /// Drops `SpeakerEncoder` before loading `CodecEncoder` to keep peak VRAM minimal.
+    pub fn extract_voice_ref_files(
+        &mut self,
+        talker_model: &Path,
+        codec_model: &Path,
+        audio_path: &Path,
+        on_phase: &mut dyn FnMut(&str),
+    ) -> Result<(Vec<f32>, Vec<i32>, usize, f64)> {
+        extract_voice_ref_with_rt(&mut self.rt, talker_model, codec_model, audio_path, on_phase)
+    }
+}
+
+fn extract_voice_ref_with_rt(
+    rt: &mut CudaRuntime,
+    talker_model: &Path,
+    codec_model: &Path,
+    audio_path: &Path,
+    on_phase: &mut dyn FnMut(&str),
+) -> Result<(Vec<f32>, Vec<i32>, usize, f64)> {
+    on_phase("LOADING WAV");
+    let audio_24k = crate::audio::load_wav_24k_mono(audio_path)?;
+    if audio_24k.len() < 1920 {
+        bail!(
+            "reference audio is too short ({} samples @ 24kHz, need at least 1920)",
+            audio_24k.len()
+        );
+    }
+    let audio_sec = audio_24k.len() as f64 / 24_000.0;
+
+    on_phase("SPEAKER ENCODER");
+    let spk_emb = {
+        let talker_gf = GgufFile::open(talker_model)?;
+        let spk_enc = crate::model::speaker_encoder::SpeakerEncoder::load(rt, &talker_gf)?;
+        let emb = spk_enc.extract_from_audio_24k(rt, &audio_24k)?;
+        drop(spk_enc);
+        drop(talker_gf);
+        emb
+    };
+
+    on_phase("CODEC ENCODER");
+    let (rvq_codes, rvq_frames) = {
+        let codec_gf = GgufFile::open(codec_model)?;
+        let codec_enc = crate::model::codec_encoder::CodecEncoder::load(rt, &codec_gf)?;
+        let out = codec_enc.encode_audio_24k(rt, &audio_24k)?;
+        drop(codec_enc);
+        drop(codec_gf);
+        out
+    };
+
+    Ok((spk_emb, rvq_codes, rvq_frames, audio_sec))
+}
+
+/// Extract speaker embedding and RVQ codes using a fresh temporary CUDA runtime.
+pub fn extract_voice_ref_standalone(
+    device_id: usize,
+    talker_model: &Path,
+    codec_model: &Path,
+    audio_path: &Path,
+    on_phase: &mut dyn FnMut(&str),
+) -> Result<(Vec<f32>, Vec<i32>, usize, f64)> {
+    on_phase("INIT CUDA");
+    let mut rt = CudaRuntime::new(device_id)?;
+    extract_voice_ref_with_rt(&mut rt, talker_model, codec_model, audio_path, on_phase)
 }

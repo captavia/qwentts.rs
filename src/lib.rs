@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod bpe;
 pub mod cli;
+pub mod config;
 pub mod cuda;
 pub mod gguf;
 pub mod model;

@@ -50,9 +50,44 @@ Benchmarked with **Q8_0** weights (`qwen-talker-0.6b-base-Q8_0.gguf` + `qwen-tok
 
 ## Quick Start
 
-### 1. Extract a Voice Preset (`add-ref`)
+Running `qwentts-rs` with no arguments launches the **interactive TUI** directly. On first launch without configured models, it opens the `4 Settings` tab where you can auto-scan (`.gguf` files are classified automatically) or browse for Talker and Codec models, then press `L` to load and persist them to TOML.
 
-Creates `<ref-dir>/<name>.{spk,rvq,txt}` (defaults to `./ref`). Only `.wav` files are accepted (no automatic format conversion).
+### Configuration Persistence (TOML)
+
+Settings (model paths, directories, CUDA device, sampling parameters, selected voice/language, auto-play, and HTTP server options) are automatically saved as TOML. Synthesis history is stored alongside the config file as `history.json` (or `<stem>.history.json` for portable configs).
+
+Config path lookup priority:
+
+1. Global CLI flag `--config <PATH>`
+2. Environment variable `QWENTTS_CONFIG`
+3. Portable `./qwentts-rs.toml` (when present)
+4. Portable `<exe_dir>/qwentts-rs.toml` (when present)
+5. Standard user config directory (`$XDG_CONFIG_HOME/qwentts-rs/config.toml` / `~/.config/qwentts-rs/config.toml` on Unix, `%APPDATA%\qwentts-rs\config.toml` on Windows)
+
+All subcommands (`synth`, `add-ref`, `serve`) automatically fall back to the saved config when `-m/--model`, `-c/--codec`, `--ref-dir`, or `--device` are omitted. Explicit CLI flags always take precedence.
+
+### 1. Interactive Terminal UI (Default)
+
+```bash
+# Default launch (loads saved config or opens Settings setup)
+qwentts-rs
+
+# Override paths for a single session without overwriting config.toml
+qwentts-rs -m qwen-talker-0.6b-base-Q8_0.gguf -c qwen-tokenizer-12hz-Q8_0.gguf --ref-dir ./ref --out-dir ./out
+
+# Explicit subcommand alias and custom config file
+qwentts-rs --config ./qwentts-rs.toml tui
+```
+
+Four tabs are built in:
+- **`1 Overview`**: live inference progress, VRAM/RSS + embedded HTTP status, recent jobs (`P` plays latest), and voice preset management (`A` imports WAV + transcript via `add-ref`, `D` deletes preset, `R` reloads).
+- **`2 History`**: persistent synthesis history with playback (`Enter`/`P`), stop (`S`/`Space`), reuse text/voice/lang (`U`), delete entry/WAV (`D`), and clear (`C`).
+- **`3 Server`**: start/stop the OpenAI-compatible HTTP server (`T`) sharing the single loaded CUDA engine (no extra VRAM copy), edit server settings, and inspect live HTTP request logs.
+- **`4 Settings`**: configure Talker/Codec GGUF paths (with metadata-based file browser), directories, CUDA device, max sequence length, sampling/seed mode (Fixed/Random + direct edit), auto-play, hot-reload (`L`), auto-scan (`F`), and save portable `./qwentts-rs.toml` (`W`).
+
+### 2. Extract a Voice Preset (`add-ref`)
+
+Creates `<ref-dir>/<name>.{spk,rvq,txt}` (defaults to `./ref` or config `paths.ref_dir`). Only `.wav` files are accepted (no automatic format conversion).
 
 ```bash
 qwentts-rs add-ref \
@@ -63,9 +98,9 @@ qwentts-rs add-ref \
   -t "Exact transcript of the reference audio."
 ```
 
-You can also pass `--text-file transcript.txt`, `--ref-dir ./ref`, and `--device 0`.
+Once models are configured in TOML, `-m` and `-c` can be omitted. You can also pass `--text-file transcript.txt`, `--ref-dir ./ref`, and `--device 0`.
 
-### 2. CLI Synthesis (`synth`)
+### 3. CLI Synthesis (`synth`)
 
 Synthesize using a saved preset from `--ref-dir`:
 
@@ -91,7 +126,7 @@ echo "你好，这是一段本地语音合成测试。" | qwentts-rs synth \
   -o output.wav
 ```
 
-### 3. OpenAI-Compatible HTTP Server (`serve`)
+### 4. OpenAI-Compatible HTTP Server (`serve`)
 
 ```bash
 qwentts-rs serve \
@@ -155,16 +190,6 @@ Notes:
 - **Optional extension fields**: `language` (`lang`), `instructions` (`instruct`), `temperature`, `top_k`, `top_p`, `repetition_penalty` (`rep_pen`), `max_tokens` (`max_new_tokens` / `max_frames`), `seed`, `do_sample`, `greedy`, `chunk_frames` (`1..=64`), `speed` (`0.25..=4.0`, validated).
 - **Response headers**: `X-Sample-Rate`, `X-Audio-Duration`, `X-Gen-Time-Ms`, `X-RTF`, `X-Frames` (non-streaming), and `X-TTFA-Ms` (streaming).
 - **Streaming parity**: identical seed and parameters produce bit-exact identical PCM16 bytes between streaming and non-streaming modes. Client disconnects abort generation early.
-
-### 4. Interactive Terminal UI (`tui`)
-
-```bash
-qwentts-rs tui \
-  -m qwen-talker-0.6b-base-Q8_0.gguf \
-  -c qwen-tokenizer-12hz-Q8_0.gguf \
-  --ref-dir ./ref \
-  --out-dir ./out
-```
 
 ## Building from Source
 

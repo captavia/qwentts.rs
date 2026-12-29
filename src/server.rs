@@ -11,6 +11,7 @@
 //! - `GET  /v1/voices` (and alias `GET /v1/audio/voices`)
 //! - `POST /v1/audio/speech` (non-streaming `wav`/`pcm` and chunked streaming)
 
+use crate::config::AppConfig;
 use crate::model::codec_decoder::TOKENIZER_SAMPLE_RATE;
 use crate::pipeline::{
     EngineConfig, PerfStats, SamplingParams, SynthesizeRequest, TtsEngine, VoiceCloneRef,
@@ -19,17 +20,18 @@ use crate::ref_store::{
     load_voice_clone_ref, scan_ref_dir, validate_voice_name, DEFAULT_REF_DIR,
 };
 use crate::wav::{encode_wav_pcm16, pcm16_le_bytes, wav_pcm16_streaming_header};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::{OffsetDateTime, UtcOffset};
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -48,27 +50,28 @@ Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
 Access-Control-Allow-Headers: Authorization, Content-Type, X-Requested-With\r\n\
 Access-Control-Expose-Headers: X-Audio-Duration, X-Gen-Time-Ms, X-RTF, X-Frames, X-Sample-Rate, X-TTFA-Ms\r\n";
 
-#[derive(Debug, Clone, Args)]
-pub struct ServerConfig {
+/// CLI arguments for `qwentts-rs serve` (omitted fields fall back to config file defaults).
+#[derive(Debug, Clone, Default, Args)]
+pub struct ServerArgs {
     /// Path to talker GGUF model
     #[arg(short, long)]
-    pub model: PathBuf,
+    pub model: Option<PathBuf>,
 
     /// Path to 12 Hz codec GGUF model
     #[arg(short, long)]
-    pub codec: PathBuf,
+    pub codec: Option<PathBuf>,
 
     /// Bind host address
-    #[arg(long, default_value = "0.0.0.0")]
-    pub host: String,
+    #[arg(long)]
+    pub host: Option<String>,
 
     /// Bind TCP port
-    #[arg(long, default_value_t = 8080)]
-    pub port: u16,
+    #[arg(long)]
+    pub port: Option<u16>,
 
     /// Directory containing voice presets (.spk / .rvq / .txt)
-    #[arg(long, alias = "voices-dir", default_value = DEFAULT_REF_DIR)]
-    pub ref_dir: PathBuf,
+    #[arg(long, alias = "voices-dir")]
+    pub ref_dir: Option<PathBuf>,
 
     /// Default voice preset or built-in speaker when voice is omitted or set to an OpenAI alias
     #[arg(long)]
@@ -79,16 +82,169 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
 
     /// CUDA device index
-    #[arg(long, default_value_t = 0)]
+    #[arg(long)]
+    pub device: Option<usize>,
+
+    /// Maximum Talker KV-cache sequence length
+    #[arg(long)]
+    pub max_seq_len: Option<usize>,
+
+    /// Default frames per audio chunk when streaming (1..=64)
+    #[arg(long)]
+    pub stream_chunk_frames: Option<usize>,
+}
+
+impl ServerArgs {
+    pub fn resolve(self, cfg: &AppConfig) -> Result<ServerConfig> {
+        let model = self
+            .model
+            .or_else(|| cfg.paths.model.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "talker model path not specified (pass -m/--model or configure paths.model in qwentts-rs)"
+                )
+            })?;
+        let codec = self
+            .codec
+            .or_else(|| cfg.paths.codec.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "codec model path not specified (pass -c/--codec or configure paths.codec in qwentts-rs)"
+                )
+            })?;
+        let host = self
+            .host
+            .unwrap_or_else(|| cfg.server.host.clone());
+        let port = self.port.unwrap_or(cfg.server.port);
+        let ref_dir = self
+            .ref_dir
+            .unwrap_or_else(|| cfg.paths.ref_dir.clone());
+        let default_voice = self
+            .default_voice
+            .or_else(|| cfg.server.default_voice.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let api_key = self
+            .api_key
+            .or_else(|| cfg.server.api_key.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let device = self.device.unwrap_or(cfg.device.index);
+        let max_seq_len = self.max_seq_len.unwrap_or(cfg.device.max_seq_len);
+        let stream_chunk_frames = self
+            .stream_chunk_frames
+            .unwrap_or(cfg.server.stream_chunk_frames)
+            .clamp(1, 64);
+
+        if port == 0 {
+            bail!("--port must be between 1 and 65535");
+        }
+
+        Ok(ServerConfig {
+            model,
+            codec,
+            host,
+            port,
+            ref_dir,
+            default_voice,
+            api_key,
+            device,
+            max_seq_len,
+            stream_chunk_frames,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Path to talker GGUF model
+    pub model: PathBuf,
+
+    /// Path to 12 Hz codec GGUF model
+    pub codec: PathBuf,
+
+    /// Bind host address
+    pub host: String,
+
+    /// Bind TCP port
+    pub port: u16,
+
+    /// Directory containing voice presets (.spk / .rvq / .txt)
+    pub ref_dir: PathBuf,
+
+    /// Default voice preset or built-in speaker when voice is omitted or set to an OpenAI alias
+    pub default_voice: Option<String>,
+
+    /// Optional Bearer API key for /v1/* endpoints (falls back to QWENTTS_API_KEY env var)
+    pub api_key: Option<String>,
+
+    /// CUDA device index
     pub device: usize,
 
     /// Maximum Talker KV-cache sequence length
-    #[arg(long, default_value_t = 4096)]
     pub max_seq_len: usize,
 
     /// Default frames per audio chunk when streaming (1..=64)
-    #[arg(long, default_value_t = 8)]
     pub stream_chunk_frames: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            model: PathBuf::new(),
+            codec: PathBuf::new(),
+            host: "0.0.0.0".to_string(),
+            port: 8080,
+            ref_dir: PathBuf::from(DEFAULT_REF_DIR),
+            default_voice: None,
+            api_key: None,
+            device: 0,
+            max_seq_len: 4096,
+            stream_chunk_frames: 8,
+        }
+    }
+}
+
+/// Options for launching the embedded HTTP server inside the TUI.
+#[derive(Debug, Clone)]
+pub struct EmbeddedServerOptions {
+    pub host: String,
+    pub port: u16,
+    pub ref_dir: PathBuf,
+    pub default_voice: Option<String>,
+    pub api_key: Option<String>,
+    pub stream_chunk_frames: usize,
+}
+
+/// Live request log entry pushed to the TUI.
+#[derive(Debug, Clone)]
+pub struct ServerRequestLog {
+    pub timestamp: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub detail: String,
+}
+
+/// Snapshot of embedded HTTP server status and counters.
+#[derive(Debug, Clone)]
+pub struct ServerStatusSnapshot {
+    pub bind_addr: String,
+    pub active_conns: usize,
+    pub queue_depth: usize,
+    pub total_requests: u64,
+    pub ok_requests: u64,
+    pub err_requests: u64,
+    pub busy: bool,
+    pub auth_enabled: bool,
+    pub stream_chunk_frames: usize,
+}
+
+fn srv_local_hms() -> String {
+    static OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+    let off = *OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+    let dt = OffsetDateTime::now_utc().to_offset(off);
+    format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second())
 }
 
 /// OpenAI-compatible `POST /v1/audio/speech` request DTO.
@@ -132,35 +288,72 @@ pub struct VoiceInfo {
 }
 
 #[derive(Debug, Clone)]
-struct BuiltinSpeakerMeta {
-    name: String,
+pub(crate) struct BuiltinSpeakerMeta {
+    pub name: String,
 }
 
 #[derive(Debug, Clone)]
-struct ServerMeta {
-    model_id: String,
-    model_size: String,
-    model_type: String,
-    device_name: String,
-    sample_rate: u32,
-    created_unix: u64,
-    default_sampling: SamplingParams,
-    builtin_speakers: Vec<BuiltinSpeakerMeta>,
+pub(crate) struct ServerMeta {
+    pub model_id: String,
+    pub model_size: String,
+    pub model_type: String,
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub created_unix: u64,
+    pub default_sampling: SamplingParams,
+    pub builtin_speakers: Vec<BuiltinSpeakerMeta>,
 }
 
-struct FullResponse {
-    samples: Vec<f32>,
-    sample_rate: u32,
-    stats: PerfStats,
+impl ServerMeta {
+    pub(crate) fn from_engine(engine: &TtsEngine, model_path: &Path) -> Self {
+        let model_id = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("qwen3-tts")
+            .to_string();
+        let device_name = engine
+            .device_name()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let created_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let builtin_speakers = engine
+            .talker
+            .speakers
+            .iter()
+            .map(|s| BuiltinSpeakerMeta {
+                name: s.name.clone(),
+            })
+            .collect();
+
+        Self {
+            model_id,
+            model_size: engine.talker.model_size.clone(),
+            model_type: engine.talker.model_type.clone(),
+            device_name,
+            sample_rate: TOKENIZER_SAMPLE_RATE,
+            created_unix,
+            default_sampling: engine.default_sampling(),
+            builtin_speakers,
+        }
+    }
 }
 
-enum StreamMessage {
+pub(crate) struct FullResponse {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub stats: PerfStats,
+}
+
+pub(crate) enum StreamMessage {
     Chunk(Vec<f32>),
     Done,
     Error(String),
 }
 
-enum WorkerJob {
+pub(crate) enum WorkerJob {
     Full {
         req: SynthesizeRequest,
         resp_tx: mpsc::Sender<Result<FullResponse, String>>,
@@ -172,16 +365,200 @@ enum WorkerJob {
     },
 }
 
+impl WorkerJob {
+    pub(crate) fn fail(self, msg: impl Into<String>) {
+        let msg = msg.into();
+        match self {
+            Self::Full { resp_tx, .. } => {
+                let _ = resp_tx.send(Err(msg));
+            }
+            Self::Stream { event_tx, .. } => {
+                let _ = event_tx.send(StreamMessage::Error(msg));
+            }
+        }
+    }
+}
+
+pub(crate) fn execute_worker_job(engine: &mut TtsEngine, job: WorkerJob) {
+    match job {
+        WorkerJob::Full { req, resp_tx } => {
+            let res = engine.synthesize(&req, None).map(|r| FullResponse {
+                samples: r.samples,
+                sample_rate: r.sample_rate,
+                stats: r.stats,
+            });
+            let _ = resp_tx.send(res.map_err(|e| format!("{e:#}")));
+        }
+        WorkerJob::Stream {
+            req,
+            chunk_frames,
+            event_tx,
+        } => {
+            let res = engine.synthesize_stream(&req, chunk_frames, |pcm| {
+                Ok(event_tx.send(StreamMessage::Chunk(pcm.to_vec())).is_ok())
+            });
+            match res {
+                Ok(_stats) => {
+                    let _ = event_tx.send(StreamMessage::Done);
+                }
+                Err(err) => {
+                    let _ = event_tx.send(StreamMessage::Error(format!("{err:#}")));
+                }
+            }
+        }
+    }
+}
+
+enum JobDispatcher {
+    Channel(mpsc::Sender<WorkerJob>),
+    Callback(Arc<dyn Fn(WorkerJob) -> bool + Send + Sync>),
+}
+
+impl JobDispatcher {
+    fn send(&self, job: WorkerJob) -> bool {
+        match self {
+            Self::Channel(tx) => tx.send(job).is_ok(),
+            Self::Callback(cb) => cb(job),
+        }
+    }
+}
+
 struct ServerState {
     meta: ServerMeta,
     ref_dir: PathBuf,
     default_voice: Option<String>,
     api_key: Option<String>,
     default_stream_chunk_frames: usize,
-    tx: mpsc::Sender<WorkerJob>,
+    dispatcher: JobDispatcher,
+    quiet: bool,
+    log_tx: Option<mpsc::Sender<ServerRequestLog>>,
     busy: AtomicBool,
     queue_depth: AtomicUsize,
     active_conns: AtomicUsize,
+    total_requests: AtomicU64,
+    ok_requests: AtomicU64,
+    err_requests: AtomicU64,
+}
+
+impl ServerState {
+    fn record_log(&self, method: &str, path: &str, status: u16, detail: impl Into<String>) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        if status < 400 {
+            self.ok_requests.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.err_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(ref tx) = self.log_tx {
+            let _ = tx.send(ServerRequestLog {
+                timestamp: srv_local_hms(),
+                method: method.to_string(),
+                path: path.to_string(),
+                status,
+                detail: detail.into(),
+            });
+        }
+    }
+}
+
+/// Handle to an embedded HTTP server running alongside the TUI.
+/// Dropping the handle stops the listener immediately and frees the TCP port.
+pub struct EmbeddedServerHandle {
+    bind_addr: String,
+    state: Arc<ServerState>,
+    worker_busy: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl EmbeddedServerHandle {
+    pub(crate) fn start(
+        opts: EmbeddedServerOptions,
+        meta: ServerMeta,
+        dispatch: Arc<dyn Fn(WorkerJob) -> bool + Send + Sync>,
+        worker_busy: Arc<AtomicBool>,
+        log_tx: mpsc::Sender<ServerRequestLog>,
+    ) -> Result<Self> {
+        let api_key = opts
+            .api_key
+            .or_else(|| std::env::var("QWENTTS_API_KEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let bind_addr = format!("{}:{}", opts.host, opts.port);
+        let listener = TcpListener::bind(&bind_addr)
+            .with_context(|| format!("failed to bind HTTP server on {bind_addr}"))?;
+        let actual_addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or(bind_addr);
+
+        let state = Arc::new(ServerState {
+            meta,
+            ref_dir: opts.ref_dir,
+            default_voice: opts.default_voice,
+            api_key,
+            default_stream_chunk_frames: opts.stream_chunk_frames.clamp(1, 64),
+            dispatcher: JobDispatcher::Callback(dispatch),
+            quiet: true,
+            log_tx: Some(log_tx),
+            busy: AtomicBool::new(false),
+            queue_depth: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            ok_requests: AtomicU64::new(0),
+            err_requests: AtomicU64::new(0),
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state_bg = Arc::clone(&state);
+        let busy_bg = Arc::clone(&worker_busy);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let accept_handle = thread::Builder::new()
+            .name("embedded-http".to_string())
+            .spawn(move || {
+                let _ = serve_listener_with_busy(listener, state_bg, busy_bg, shutdown_bg);
+            })
+            .context("failed to spawn embedded HTTP server thread")?;
+
+        Ok(Self {
+            bind_addr: actual_addr,
+            state,
+            worker_busy,
+            shutdown,
+            accept_handle: Some(accept_handle),
+        })
+    }
+
+    pub fn bind_addr(&self) -> &str {
+        &self.bind_addr
+    }
+
+    pub fn snapshot(&self) -> ServerStatusSnapshot {
+        ServerStatusSnapshot {
+            bind_addr: self.bind_addr.clone(),
+            active_conns: self.state.active_conns.load(Ordering::Relaxed),
+            queue_depth: self.state.queue_depth.load(Ordering::Relaxed),
+            total_requests: self.state.total_requests.load(Ordering::Relaxed),
+            ok_requests: self.state.ok_requests.load(Ordering::Relaxed),
+            err_requests: self.state.err_requests.load(Ordering::Relaxed),
+            busy: self.worker_busy.load(Ordering::Acquire)
+                || self.state.busy.load(Ordering::Acquire),
+            auth_enabled: self.state.api_key.is_some(),
+            stream_chunk_frames: self.state.default_stream_chunk_frames,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for EmbeddedServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct ActiveConnGuard {
@@ -336,19 +713,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
         .filter(|s| !s.is_empty());
 
     let default_stream_chunk_frames = cfg.stream_chunk_frames.clamp(1, 64);
-    let model_id = cfg
-        .model
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("qwen3-tts")
-        .to_string();
-
     let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
     let (init_tx, init_rx) = mpsc::channel::<Result<ServerMeta>>();
     let busy = Arc::new(AtomicBool::new(false));
     let busy_worker = Arc::clone(&busy);
 
+    let model_path = cfg.model.clone();
     let engine_cfg = EngineConfig {
         talker_model: cfg.model.clone(),
         codec_model: cfg.codec.clone(),
@@ -375,66 +745,14 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
                 }
             };
 
-            let device_name = engine
-                .device_name()
-                .unwrap_or_else(|_| "unknown".to_string());
-            let created_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let builtin_speakers = engine
-                .talker
-                .speakers
-                .iter()
-                .map(|s| BuiltinSpeakerMeta {
-                    name: s.name.clone(),
-                })
-                .collect();
-
-            let meta = ServerMeta {
-                model_id,
-                model_size: engine.talker.model_size.clone(),
-                model_type: engine.talker.model_type.clone(),
-                device_name,
-                sample_rate: TOKENIZER_SAMPLE_RATE,
-                created_unix,
-                default_sampling: engine.default_sampling(),
-                builtin_speakers,
-            };
-
+            let meta = ServerMeta::from_engine(&engine, &model_path);
             if init_tx.send(Ok(meta)).is_err() {
                 return;
             }
 
             while let Ok(job) = job_rx.recv() {
                 busy_worker.store(true, Ordering::Release);
-                match job {
-                    WorkerJob::Full { req, resp_tx } => {
-                        let res = engine.synthesize(&req, None).map(|r| FullResponse {
-                            samples: r.samples,
-                            sample_rate: r.sample_rate,
-                            stats: r.stats,
-                        });
-                        let _ = resp_tx.send(res.map_err(|e| format!("{e:#}")));
-                    }
-                    WorkerJob::Stream {
-                        req,
-                        chunk_frames,
-                        event_tx,
-                    } => {
-                        let res = engine.synthesize_stream(&req, chunk_frames, |pcm| {
-                            Ok(event_tx.send(StreamMessage::Chunk(pcm.to_vec())).is_ok())
-                        });
-                        match res {
-                            Ok(_stats) => {
-                                let _ = event_tx.send(StreamMessage::Done);
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(StreamMessage::Error(format!("{err:#}")));
-                            }
-                        }
-                    }
-                }
+                execute_worker_job(&mut engine, job);
                 busy_worker.store(false, Ordering::Release);
             }
         })
@@ -467,14 +785,19 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
         default_voice: cfg.default_voice,
         api_key,
         default_stream_chunk_frames,
-        tx: job_tx,
+        dispatcher: JobDispatcher::Channel(job_tx),
+        quiet: false,
+        log_tx: None,
         busy: AtomicBool::new(false),
         queue_depth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
+        total_requests: AtomicU64::new(0),
+        ok_requests: AtomicU64::new(0),
+        err_requests: AtomicU64::new(0),
     });
 
-    // Mirror worker busy state via shared AtomicBool helper.
-    let state_res = serve_listener_with_busy(listener, state, busy, Arc::new(AtomicBool::new(false)));
+    let state_res =
+        serve_listener_with_busy(listener, state, busy, Arc::new(AtomicBool::new(false)));
     drop(worker_handle);
     state_res
 }
@@ -485,17 +808,29 @@ fn serve_listener_with_busy(
     worker_busy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    for incoming in listener.incoming() {
+    let _ = listener.set_nonblocking(true);
+    loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let mut stream = match incoming {
-            Ok(s) => s,
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => {
+                // Crucial on Windows/macOS where accepted sockets can inherit non-blocking mode.
+                let _ = s.set_nonblocking(false);
+                s
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
             Err(err) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                eprintln!("[Server] accept error: {err}");
+                if !state.quiet {
+                    eprintln!("[Server] accept error: {err}");
+                }
+                thread::sleep(Duration::from_millis(20));
                 continue;
             }
         };
@@ -851,72 +1186,93 @@ fn dispatch_request(
     worker_busy: &AtomicBool,
 ) -> bool {
     if req.method == "OPTIONS" {
+        state.record_log(&req.method, &req.path, 204, "cors preflight");
         return write_empty_response(stream, 204, "No Content", "", req.keep_alive);
     }
 
     if req.path.starts_with("/v1/") {
         if let Err(err) = check_bearer_auth(req, state) {
+            state.record_log(&req.method, &req.path, err.status, err.message.clone());
             return write_json_error(stream, &err, req.keep_alive);
         }
     }
 
     match req.path.as_str() {
         "/" | "/health" => match req.method.as_str() {
-            "GET" => handle_health(stream, state, worker_busy, false, req.keep_alive),
-            "HEAD" => handle_health(stream, state, worker_busy, true, req.keep_alive),
-            _ => write_json_error(
-                stream,
-                &ApiError::method_not_allowed("GET, HEAD, OPTIONS"),
-                req.keep_alive,
-            ),
+            "GET" => {
+                state.record_log(&req.method, &req.path, 200, "ok");
+                handle_health(stream, state, worker_busy, false, req.keep_alive)
+            }
+            "HEAD" => {
+                state.record_log(&req.method, &req.path, 200, "ok");
+                handle_health(stream, state, worker_busy, true, req.keep_alive)
+            }
+            _ => {
+                let err = ApiError::method_not_allowed("GET, HEAD, OPTIONS");
+                state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                write_json_error(stream, &err, req.keep_alive)
+            }
         },
         "/v1/models" => match req.method.as_str() {
-            "GET" => handle_list_models(stream, state, req.keep_alive),
-            _ => write_json_error(
-                stream,
-                &ApiError::method_not_allowed("GET, OPTIONS"),
-                req.keep_alive,
-            ),
+            "GET" => {
+                state.record_log(&req.method, &req.path, 200, "list models");
+                handle_list_models(stream, state, req.keep_alive)
+            }
+            _ => {
+                let err = ApiError::method_not_allowed("GET, OPTIONS");
+                state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                write_json_error(stream, &err, req.keep_alive)
+            }
         },
         path if path.starts_with("/v1/models/") => {
             let model_id = &path["/v1/models/".len()..];
             if model_id.is_empty() || model_id.contains('/') {
-                return write_json_error(
-                    stream,
-                    &ApiError::not_found(format!("Unknown endpoint: {}", req.path), None),
-                    req.keep_alive,
-                );
+                let err = ApiError::not_found(format!("Unknown endpoint: {}", req.path), None);
+                state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                return write_json_error(stream, &err, req.keep_alive);
             }
             match req.method.as_str() {
-                "GET" => handle_get_model(stream, state, model_id, req.keep_alive),
-                _ => write_json_error(
-                    stream,
-                    &ApiError::method_not_allowed("GET, OPTIONS"),
-                    req.keep_alive,
-                ),
+                "GET" => {
+                    let exists = model_ids(&state.meta).iter().any(|m| m == model_id);
+                    state.record_log(
+                        &req.method,
+                        &req.path,
+                        if exists { 200 } else { 404 },
+                        model_id.to_string(),
+                    );
+                    handle_get_model(stream, state, model_id, req.keep_alive)
+                }
+                _ => {
+                    let err = ApiError::method_not_allowed("GET, OPTIONS");
+                    state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                    write_json_error(stream, &err, req.keep_alive)
+                }
             }
         }
         "/v1/voices" | "/v1/audio/voices" => match req.method.as_str() {
-            "GET" => handle_list_voices(stream, state, req.keep_alive),
-            _ => write_json_error(
-                stream,
-                &ApiError::method_not_allowed("GET, OPTIONS"),
-                req.keep_alive,
-            ),
+            "GET" => {
+                state.record_log(&req.method, &req.path, 200, "list voices");
+                handle_list_voices(stream, state, req.keep_alive)
+            }
+            _ => {
+                let err = ApiError::method_not_allowed("GET, OPTIONS");
+                state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                write_json_error(stream, &err, req.keep_alive)
+            }
         },
         "/v1/audio/speech" => match req.method.as_str() {
             "POST" => handle_audio_speech(stream, req, state),
-            _ => write_json_error(
-                stream,
-                &ApiError::method_not_allowed("POST, OPTIONS"),
-                req.keep_alive,
-            ),
+            _ => {
+                let err = ApiError::method_not_allowed("POST, OPTIONS");
+                state.record_log(&req.method, &req.path, err.status, err.message.clone());
+                write_json_error(stream, &err, req.keep_alive)
+            }
         },
-        _ => write_json_error(
-            stream,
-            &ApiError::not_found(format!("Unknown endpoint: {}", req.path), None),
-            req.keep_alive,
-        ),
+        _ => {
+            let err = ApiError::not_found(format!("Unknown endpoint: {}", req.path), None);
+            state.record_log(&req.method, &req.path, err.status, err.message.clone());
+            write_json_error(stream, &err, req.keep_alive)
+        }
     }
 }
 
@@ -1304,55 +1660,67 @@ fn handle_audio_speech(stream: &mut TcpStream, http_req: &ParsedRequest, state: 
     let dto: SpeechRequest = match serde_json::from_slice(&http_req.body) {
         Ok(d) => d,
         Err(err) => {
-            return write_json_error(
-                stream,
-                &ApiError::bad_request(format!("Invalid JSON body: {err}"), None),
-                http_req.keep_alive,
-            );
+            let api_err = ApiError::bad_request(format!("Invalid JSON body: {err}"), None);
+            state.record_log(&http_req.method, &http_req.path, api_err.status, api_err.message.clone());
+            return write_json_error(stream, &api_err, http_req.keep_alive);
         }
     };
+    let req_voice_label = dto
+        .voice
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
 
     let (synth_req, format, want_stream, chunk_frames) = match build_synth_request(state, dto) {
         Ok(v) => v,
-        Err(err) => return write_json_error(stream, &err, http_req.keep_alive),
+        Err(err) => {
+            state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+            return write_json_error(stream, &err, http_req.keep_alive);
+        }
+    };
+    let fmt_label = match format {
+        AudioFormat::Wav => "wav",
+        AudioFormat::Pcm => "pcm",
     };
 
     let _qguard = QueueGuard::new(&state.queue_depth);
 
     if !want_stream {
         let (resp_tx, resp_rx) = mpsc::channel();
-        if state
-            .tx
-            .send(WorkerJob::Full {
-                req: synth_req,
-                resp_tx,
-            })
-            .is_err()
-        {
-            return write_json_error(
-                stream,
-                &ApiError::server_error("TTS engine worker is not running"),
-                http_req.keep_alive,
-            );
+        if !state.dispatcher.send(WorkerJob::Full {
+            req: synth_req,
+            resp_tx,
+        }) {
+            let err = ApiError::server_error("TTS engine worker is not running");
+            state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+            return write_json_error(stream, &err, http_req.keep_alive);
         }
 
         let res = match resp_rx.recv() {
             Ok(Ok(r)) => r,
             Ok(Err(msg)) => {
-                return write_json_error(
-                    stream,
-                    &ApiError::server_error(msg),
-                    http_req.keep_alive,
-                );
+                let err = ApiError::server_error(msg);
+                state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+                return write_json_error(stream, &err, http_req.keep_alive);
             }
             Err(_) => {
-                return write_json_error(
-                    stream,
-                    &ApiError::server_error("TTS engine worker disconnected"),
-                    http_req.keep_alive,
-                );
+                let err = ApiError::server_error("TTS engine worker disconnected");
+                state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+                return write_json_error(stream, &err, http_req.keep_alive);
             }
         };
+
+        state.record_log(
+            &http_req.method,
+            &http_req.path,
+            200,
+            format!(
+                "voice={req_voice_label} {fmt_label} {:.2}s RTF={:.3}",
+                res.stats.audio_sec, res.stats.rtf
+            ),
+        );
 
         let body = match format {
             AudioFormat::Wav => encode_wav_pcm16(&res.samples, res.sample_rate),
@@ -1392,42 +1760,38 @@ fn handle_audio_speech(stream: &mut TcpStream, http_req: &ParsedRequest, state: 
     // Streaming mode: wait for the first worker message before committing HTTP 200 headers.
     let t_start = Instant::now();
     let (event_tx, event_rx) = mpsc::channel();
-    if state
-        .tx
-        .send(WorkerJob::Stream {
-            req: synth_req,
-            chunk_frames,
-            event_tx,
-        })
-        .is_err()
-    {
-        return write_json_error(
-            stream,
-            &ApiError::server_error("TTS engine worker is not running"),
-            http_req.keep_alive,
-        );
+    if !state.dispatcher.send(WorkerJob::Stream {
+        req: synth_req,
+        chunk_frames,
+        event_tx,
+    }) {
+        let err = ApiError::server_error("TTS engine worker is not running");
+        state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+        return write_json_error(stream, &err, http_req.keep_alive);
     }
 
     let first_msg = match event_rx.recv() {
         Ok(m) => m,
         Err(_) => {
-            return write_json_error(
-                stream,
-                &ApiError::server_error("TTS engine worker disconnected"),
-                http_req.keep_alive,
-            );
+            let err = ApiError::server_error("TTS engine worker disconnected");
+            state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+            return write_json_error(stream, &err, http_req.keep_alive);
         }
     };
 
     if let StreamMessage::Error(msg) = first_msg {
-        return write_json_error(
-            stream,
-            &ApiError::server_error(msg),
-            http_req.keep_alive,
-        );
+        let err = ApiError::server_error(msg);
+        state.record_log(&http_req.method, &http_req.path, err.status, err.message.clone());
+        return write_json_error(stream, &err, http_req.keep_alive);
     }
 
     let ttfa_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    state.record_log(
+        &http_req.method,
+        &http_req.path,
+        200,
+        format!("voice={req_voice_label} {fmt_label} stream TTFA={ttfa_ms:.0}ms"),
+    );
     let headers = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: {}\r\n\
@@ -1484,7 +1848,9 @@ fn handle_audio_speech(stream: &mut TcpStream, http_req: &ParsedRequest, state: 
                 return stream.write_all(b"0\r\n\r\n").is_ok() && stream.flush().is_ok();
             }
             StreamMessage::Error(err) => {
-                eprintln!("[Server] streaming synthesis error after headers sent: {err}");
+                if !state.quiet {
+                    eprintln!("[Server] streaming synthesis error after headers sent: {err}");
+                }
                 return false;
             }
         }
@@ -1682,10 +2048,15 @@ mod tests {
             default_voice: None,
             api_key: api_key.map(|s| s.to_string()),
             default_stream_chunk_frames: 8,
-            tx,
+            dispatcher: JobDispatcher::Channel(tx),
+            quiet: true,
+            log_tx: None,
             busy: AtomicBool::new(false),
             queue_depth: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            ok_requests: AtomicU64::new(0),
+            err_requests: AtomicU64::new(0),
         });
 
         let shutdown_srv = Arc::clone(&shutdown);
@@ -2079,5 +2450,101 @@ mod tests {
         let r4 = read_response_on_stream(&mut s2, &mut b2);
         assert_eq!(r4.status, 200);
         assert_eq!(r4.body.len(), 12);
+    }
+
+    #[test]
+    fn embedded_server_start_stop_and_metrics() {
+        let (tx, rx) = mpsc::channel::<WorkerJob>();
+        let worker = thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job.fail("mock error");
+            }
+        });
+        let (log_tx, log_rx) = mpsc::channel::<ServerRequestLog>();
+        let meta = ServerMeta {
+            model_id: "mock-tts".to_string(),
+            model_size: "0.6b".to_string(),
+            model_type: "base".to_string(),
+            device_name: "MockGPU".to_string(),
+            sample_rate: 24_000,
+            created_unix: 1700000000,
+            default_sampling: mock_sampling(),
+            builtin_speakers: Vec::new(),
+        };
+        let dispatch = Arc::new(move |job: WorkerJob| tx.send(job).is_ok());
+        let opts = EmbeddedServerOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            ref_dir: PathBuf::from("./nonexistent_ref_dir_test"),
+            default_voice: None,
+            api_key: None,
+            stream_chunk_frames: 8,
+        };
+        let mut handle = EmbeddedServerHandle::start(
+            opts,
+            meta,
+            dispatch,
+            Arc::new(AtomicBool::new(false)),
+            log_tx,
+        )
+        .unwrap();
+        let addr = handle.bind_addr().to_string();
+
+        let r_ok = send_raw(
+            &addr,
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(r_ok.status, 200);
+
+        let r_err = post_json(&addr, "/v1/audio/speech", r#"{"input":"hi"}"#, "");
+        assert_eq!(r_err.status, 500);
+
+        let snap = handle.snapshot();
+        assert_eq!(snap.total_requests, 2);
+        assert_eq!(snap.ok_requests, 1);
+        assert_eq!(snap.err_requests, 1);
+
+        let l1 = log_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(l1.status, 200);
+        let l2 = log_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(l2.status, 500);
+
+        // Stop releases TCP port immediately so rebinding the exact address succeeds.
+        handle.stop();
+        let rebind = TcpListener::bind(&addr);
+        assert!(rebind.is_ok(), "port {addr} was not released after stop()");
+        drop(rebind);
+        drop(worker);
+    }
+
+    #[test]
+    fn server_args_resolve_with_config_fallback() {
+        let mut cfg = AppConfig::default();
+        cfg.paths.model = Some(PathBuf::from("cfg_model.gguf"));
+        cfg.paths.codec = Some(PathBuf::from("cfg_codec.gguf"));
+        cfg.paths.ref_dir = PathBuf::from("./cfg_ref");
+        cfg.device.index = 2;
+        cfg.device.max_seq_len = 2048;
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.server.port = 9100;
+        cfg.server.stream_chunk_frames = 10;
+
+        let resolved = ServerArgs {
+            port: Some(9200),
+            ..Default::default()
+        }
+        .resolve(&cfg)
+        .unwrap();
+        assert_eq!(resolved.model, PathBuf::from("cfg_model.gguf"));
+        assert_eq!(resolved.codec, PathBuf::from("cfg_codec.gguf"));
+        assert_eq!(resolved.ref_dir, PathBuf::from("./cfg_ref"));
+        assert_eq!(resolved.device, 2);
+        assert_eq!(resolved.max_seq_len, 2048);
+        assert_eq!(resolved.host, "127.0.0.1");
+        assert_eq!(resolved.port, 9200); // CLI override wins
+        assert_eq!(resolved.stream_chunk_frames, 10);
+
+        let empty_cfg = AppConfig::default();
+        assert!(ServerArgs::default().resolve(&empty_cfg).is_err());
     }
 }

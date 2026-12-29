@@ -124,6 +124,23 @@ pub fn save_voice_ref(
     Ok((spk_path, rvq_path, txt_path))
 }
 
+/// Delete `<name>.spk`, `<name>.rvq`, and `<name>.txt` from `ref_dir`.
+/// Returns how many files were removed.
+pub fn delete_voice_ref(ref_dir: impl AsRef<Path>, name: &str) -> Result<usize> {
+    validate_voice_name(name)?;
+    let dir = ref_dir.as_ref();
+    let mut removed = 0usize;
+    for ext in ["spk", "rvq", "txt"] {
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.is_file() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("failed to delete {}", path.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +186,12 @@ mod tests {
         assert_eq!(rvq2, rvq);
         assert_eq!(frames2, frames);
         assert_eq!(txt2, "hello world");
+
+        let removed = delete_voice_ref(&dir, "demo").unwrap();
+        assert_eq!(removed, 3);
+        assert!(scan_ref_dir(&dir).unwrap().is_empty());
+        assert_eq!(delete_voice_ref(&dir, "demo").unwrap(), 0);
+        assert!(delete_voice_ref(&dir, "../evil").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
